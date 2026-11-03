@@ -686,13 +686,12 @@ function _VirtualDom_quickVisit(vNode, tNode)
 	var facts = vNode.__facts;
 	if (facts)
 	{
-		var props = facts[__4_PROPS];
-		if (props)
-		{
-			if ('value' in props) { domNode.value = props.value; }
-			if ('checked' in props) { domNode.checked = props.checked; }
-			if ('selectedIndex' in props) { domNode.selectedIndex = props.selectedIndex; }
-		}
+		// Properties live directly on `facts` (see _VirtualDom_organizeFacts); the
+		// a__1_* keys hold the other fact groups. (This used to read a nonexistent
+		// `__4_PROPS` macro, which threw a ReferenceError on every lazy skip.)
+		if ('value' in facts && domNode.value !== facts.value) { domNode.value = facts.value; }
+		if ('checked' in facts && domNode.checked !== facts.checked) { domNode.checked = facts.checked; }
+		if ('selectedIndex' in facts && domNode.selectedIndex !== facts.selectedIndex) { domNode.selectedIndex = facts.selectedIndex; }
 	}
 
 	var vKids = tag === __2_KEYED_NODE
@@ -1517,7 +1516,10 @@ function _VirtualDom_applyAttrs(domNode, attrs)
 			// className is already "" (e.g. every non-selected row on Create).
 			if (typeof value !== 'undefined')
 			{
-				if (value || domNode.className) { domNode.className = value; }
+				// SVG elements expose className as a read-only SVGAnimatedString:
+				// assigning it throws in strict mode, so they take setAttribute.
+				if (typeof domNode.className !== 'string') { domNode.setAttribute('class', value); }
+				else if (value || domNode.className) { domNode.className = value; }
 			}
 			else { domNode.removeAttribute('class'); }
 		}
