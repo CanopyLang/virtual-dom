@@ -22,7 +22,7 @@ function _DTH_resolve(val) {
         val = val.f(_List_Nil, _List_Nil, _List_Nil, _List_Nil);
     }
     if (val && val.$ === __DTH_THUNK) {
-        val = val.__node || (val.__node = val.__thunk());
+        val = _VirtualDom_forceThunk(val);
         return _DTH_resolve(val);
     }
     return val;
@@ -57,6 +57,7 @@ function _DTH_listToArray(list) {
  * Returns the container element.
  *
  * @canopy-type VirtualDom.Node msg -> Container
+ * @name renderToContainer
  */
 function renderToContainer(vNode) {
     vNode = _DTH_resolve(vNode);
@@ -86,6 +87,7 @@ function renderToContainer(vNode) {
  * what was previously rendered or last updated to.
  *
  * @canopy-type Container -> VirtualDom.Node msg -> VirtualDom.Node msg -> Container
+ * @name updateInContainer
  */
 function updateInContainer(container, oldVNode, newVNode) {
     oldVNode = _DTH_resolve(oldVNode);
@@ -96,8 +98,9 @@ function updateInContainer(container, oldVNode, newVNode) {
 
     var newDomNode = _VirtualDom_update(rootDomNode, oldVNode, newVNode, eventNode);
 
-    // If the root DOM node was replaced, swap it in the container
-    if (newDomNode !== rootDomNode) {
+    // A redraw of the root replaces it in its parent (the container) itself;
+    // swap it in only when the runtime did not.
+    if (newDomNode !== rootDomNode && newDomNode.parentNode !== container) {
         container.replaceChild(newDomNode, rootDomNode);
     }
 
@@ -110,6 +113,7 @@ function updateInContainer(container, oldVNode, newVNode) {
  * Returns 0 if the container is empty.
  *
  * @canopy-type Container -> Int
+ * @name getChildCount
  */
 function getChildCount(container) {
     var root = container.firstChild;
@@ -122,6 +126,7 @@ function getChildCount(container) {
  * Returns Nothing if the index is out of bounds or the child is a text node.
  *
  * @canopy-type Container -> Int -> Maybe String
+ * @name getChildTag
  */
 function getChildTag(container, index) {
     var root = container.firstChild;
@@ -138,6 +143,7 @@ function getChildTag(container, index) {
  * Returns Nothing if the index is out of bounds.
  *
  * @canopy-type Container -> Int -> Maybe String
+ * @name getChildText
  */
 function getChildText(container, index) {
     var root = container.firstChild;
@@ -152,6 +158,7 @@ function getChildText(container, index) {
  * Get the full text content of the rendered root element.
  *
  * @canopy-type Container -> String
+ * @name getTextContent
  */
 function getTextContent(container) {
     var root = container.firstChild;
@@ -163,6 +170,7 @@ function getTextContent(container) {
  * Get the innerHTML of the rendered root element.
  *
  * @canopy-type Container -> String
+ * @name getInnerHTML
  */
 function getInnerHTML(container) {
     var root = container.firstChild;
@@ -175,6 +183,7 @@ function getInnerHTML(container) {
  * Returns Nothing if the attribute is not set.
  *
  * @canopy-type Container -> String -> Maybe String
+ * @name getDomAttribute
  */
 function getDomAttribute(container, name) {
     var root = container.firstChild;
@@ -191,6 +200,7 @@ function getDomAttribute(container, name) {
  * Returns Nothing if the property is undefined.
  *
  * @canopy-type Container -> String -> Maybe String
+ * @name getDomProperty
  */
 function getDomProperty(container, name) {
     var root = container.firstChild;
@@ -207,6 +217,7 @@ function getDomProperty(container, name) {
  * Returns Nothing if the property is not set (empty string).
  *
  * @canopy-type Container -> String -> Maybe String
+ * @name getDomStyle
  */
 function getDomStyle(container, name) {
     var root = container.firstChild;
@@ -226,6 +237,7 @@ function getDomStyle(container, name) {
  * root.childNodes[0].childNodes[2].childNodes[1]
  *
  * @canopy-type Container -> List Int -> Maybe Container
+ * @name getChildAtPath
  */
 function getChildAtPath(container, path) {
     var indices = _DTH_listToArray(path);
@@ -250,6 +262,7 @@ function getChildAtPath(container, path) {
  * rather than recreating them).
  *
  * @canopy-type Container -> Container -> Bool
+ * @name isDomSameNode
  */
 function isDomSameNode(node1, node2) {
     return node1 === node2;
@@ -261,6 +274,7 @@ function isDomSameNode(node1, node2) {
  * Returns Nothing if the container is empty or the root is a text node.
  *
  * @canopy-type Container -> Maybe String
+ * @name getRootTag
  */
 function getRootTag(container) {
     var root = container.firstChild;
@@ -276,6 +290,7 @@ function getRootTag(container) {
  * Returns empty string if the container is empty.
  *
  * @canopy-type Container -> String
+ * @name getRootText
  */
 function getRootText(container) {
     var root = container.firstChild;

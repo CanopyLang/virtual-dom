@@ -376,8 +376,12 @@ function _VirtualDom_forceThunk(vNode)
 		case 4: vNode.__node = A3(fn, refs[1], refs[2], refs[3]); break;
 		case 5: vNode.__node = A4(fn, refs[1], refs[2], refs[3], refs[4]); break;
 		default:
+			// lazy5..lazy8: apply the curried view function to every argument,
+			// with the uncurried fast path when its arity matches (as A5..A8 do).
 			var args = refs.slice(1);
-			vNode.__node = fn.apply(null, args);
+			vNode.__node = fn.a === args.length
+				? fn.f.apply(null, args)
+				: args.reduce(function(partial, arg) { return partial(arg); }, fn);
 	}
 	return vNode.__node;
 }
@@ -977,23 +981,14 @@ var attributeNS = F3(function(namespace, key, value)
 // ============================================================================
 // XSS ATTACK VECTOR CHECKS
 //
-// For some reason, tabs can appear in href protocols and it still works.
-// So '\tjava\tSCRIPT:alert("!!!")' and 'javascript:alert("!!!")' are the same
-// in practice. That is why _VirtualDom_RE_js and _VirtualDom_RE_js_html look
-// so freaky.
-//
-// Pulling the regular expressions out to the top level gives a slight speed
-// boost in small benchmarks (4-10%) but hoisting values to reduce allocation
-// can be unpredictable in large programs where JIT may have a harder time with
-// functions that are not fully self-contained. The benefit is more that the js
-// and js_html ones are so weird that I prefer to see them near each other.
+// Tabs and newlines can appear inside a URI scheme and it still works, so
+// '\tjava\tSCRIPT:alert("!!!")' and 'javascript:alert("!!!")' are the same
+// in practice. _VirtualDom_uriScheme reads a scheme the way a browser does.
 // ============================================================================
 
 
 var _VirtualDom_RE_script = /^script$/i;
 var _VirtualDom_RE_on_formAction = /^(on|formAction$)/i;
-var _VirtualDom_RE_js = /^\s*j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:/i;
-var _VirtualDom_RE_js_html = /^\s*(j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:|d\s*a\s*t\s*a\s*:\s*t\s*e\s*x\s*t\s*\/\s*h\s*t\s*m\s*l\s*(,|;))/i;
 
 
 /**
@@ -1036,52 +1031,101 @@ function noInnerHtmlOrFormAction(key)
 }
 
 /**
- * List of URI protocols that can execute code or load arbitrary content,
- * and must never appear in href/src/action attributes.
+ * URI schemes that run script when followed or loaded. They are blocked by
+ * every URI sanitizer.
  */
-var _VirtualDom_DANGEROUS_PROTOCOLS = ['javascript', 'data', 'vbscript', 'file'];
+var _VirtualDom_SCRIPT_SCHEMES = ['javascript', 'vbscript'];
 
 /**
- * Return true if the URI string uses a dangerous protocol.
- * Uses the URL API for accurate parsing, falling back to the legacy regex
- * for browsers where URL is unavailable.
+ * The scheme of a URI as a browser reads it, lowercased, or null for a
+ * relative URI. Browsers drop leading C0 controls and spaces and ignore tabs
+ * and newlines anywhere, so '\tjava\tSCRIPT:alert(1)' has the scheme
+ * "javascript". This does not depend on `location` or the URL API, so the
+ * result is the same in a browser, in Node and in a worker (SSR).
+ * @param {string} value
+ * @returns {string|null}
+ */
+function _VirtualDom_uriScheme(value)
+{
+	var cleaned = value.replace(/^[\u0000-\u0020]+/, '').replace(/[\t\n\r]/g, '');
+	var match = /^([a-z][a-z0-9+.\-]*):/i.exec(cleaned);
+	return match ? match[1].toLowerCase() : null;
+}
+
+/**
+ * The media type of a data: URI (lowercased, without parameters).
+ * @param {string} value - a URI whose scheme is "data"
+ * @returns {string}
+ */
+function _VirtualDom_dataMediaType(value)
+{
+	var cleaned = value.replace(/[\u0000-\u0020]/g, '');
+	var body = cleaned.slice(cleaned.indexOf(':') + 1);
+	var end = body.search(/[;,]/);
+	return (end < 0 ? body : body.slice(0, end)).toLowerCase();
+}
+
+/**
+ * True for a URI that runs script (javascript:, vbscript:).
+ * @param {string} value
+ * @returns {boolean}
+ */
+function _VirtualDom_isScriptUri(value)
+{
+	if (typeof value !== 'string') return false;
+	var scheme = _VirtualDom_uriScheme(value);
+	return scheme !== null && _VirtualDom_SCRIPT_SCHEMES.indexOf(scheme) >= 0;
+}
+
+/**
+ * Media types of data: URIs that load a document able to run script when
+ * used as an iframe, object or embed source: HTML, XHTML, SVG and generic
+ * XML (which can carry XHTML or SVG elements).
+ */
+var _VirtualDom_SCRIPT_DOCUMENT_TYPES = [
+	'text/html',
+	'application/xhtml+xml',
+	'image/svg+xml',
+	'text/xml',
+	'application/xml'
+];
+
+/**
+ * True for a URI that runs script or loads a document with script: the
+ * script schemes, file:, and data: URIs of a script-capable document
+ * (`_VirtualDom_SCRIPT_DOCUMENT_TYPES`). Other data: URIs (raster images,
+ * fonts, audio) are allowed, so `img` sources such as
+ * "data:image/png;base64,..." keep working.
  * @param {string} value
  * @returns {boolean}
  */
 function _VirtualDom_isDangerousUri(value)
 {
 	if (typeof value !== 'string') return false;
-	try
-	{
-		var url = new URL(value, location.href);
-		// url.protocol includes the trailing colon, e.g. "javascript:"
-		var proto = url.protocol.slice(0, -1).toLowerCase();
-		return _VirtualDom_DANGEROUS_PROTOCOLS.indexOf(proto) >= 0;
-	}
-	catch (_)
-	{
-		// URL constructor throws for relative URLs without a base — treat as safe.
-		// Still guard against the classic tab-obfuscated javascript: pattern.
-		return _VirtualDom_RE_js.test(value);
-	}
+	var scheme = _VirtualDom_uriScheme(value);
+	if (scheme === null) return false;
+	if (_VirtualDom_SCRIPT_SCHEMES.indexOf(scheme) >= 0 || scheme === 'file') return true;
+	if (scheme !== 'data') return false;
+	return _VirtualDom_SCRIPT_DOCUMENT_TYPES.indexOf(_VirtualDom_dataMediaType(value)) >= 0;
 }
 
 /**
- * Sanitize URI string values by stripping javascript: and other dangerous
- * protocol URIs to prevent XSS.
+ * Sanitize URI string values by stripping javascript: and vbscript: URIs to
+ * prevent XSS.
  * @canopy-type String -> String
  * @name noJavaScriptUri
  * @param {string} value - URI value to sanitize
- * @returns {string} Empty string if dangerous URI, otherwise unchanged
+ * @returns {string} Empty string if the URI runs script, otherwise unchanged
  */
 function noJavaScriptUri(value)
 {
-	return _VirtualDom_isDangerousUri(value) ? '' : value;
+	return _VirtualDom_isScriptUri(value) ? '' : value;
 }
 
 /**
- * Sanitize URI string values by stripping javascript:, data:, vbscript:,
- * and file: protocol URIs to prevent XSS.
+ * Sanitize URI string values by stripping javascript:, vbscript: and file:
+ * URIs and data: URIs of script-capable documents (HTML, XHTML, SVG, XML)
+ * to prevent XSS. Other data: URIs, such as raster images, are kept.
  * @canopy-type String -> String
  * @name noJavaScriptOrHtmlUri
  * @param {string} value - URI value to sanitize
@@ -2559,20 +2603,20 @@ function _VirtualDom_updateTNodeKeyedKids(domNode, kidTNodes, xKids, yKids, even
 	}
 
 	// Opt FR: full-replace in-place — when all new keys are completely different (detected via
-	// first/middle/last key check), reuse existing DOM nodes by updating their content via
-	// deferred Phase2 rAF. This gives bench = 2F-P (same as sync) while keeping updateIfNeeded
-	// fast (Phase2 runs in M+2 but after rAF2_bench since compiledUpdater is near-instant).
+	// first/middle/last key check), reuse the existing DOM nodes position by position and patch
+	// their content, instead of moving nodes. The patch is synchronous: the DOM matches the new
+	// view when the update returns (an earlier deferral to the next animation frame showed the
+	// old content for a frame and used canopy/browser's _Browser_requestAnimationFrame, which a
+	// virtual-dom without canopy/browser does not have).
 	if (xKids.length === yKids.length && xKids.length >= 4 &&
 		xKids[0].a !== yKids[0].a &&
 		xKids[xKids.length >> 1].a !== yKids[xKids.length >> 1].a &&
 		xKids[xKids.length - 1].a !== yKids[xKids.length - 1].a)
 	{
-		var _kT = kidTNodes, _xK = xKids, _yK = yKids, _eN = eventNode;
-		_Browser_requestAnimationFrame(function() {
-			for (var i = 0; i < _kT.length; i++) {
-				_kT[i] = _VirtualDom_updateTNode(_kT[i], _xK[i].b, _yK[i].b, _eN);
-			}
-		});
+		for (var fr = 0; fr < kidTNodes.length; fr++)
+		{
+			kidTNodes[fr] = _VirtualDom_updateTNode(kidTNodes[fr], xKids[fr].b, yKids[fr].b, eventNode);
+		}
 		return kidTNodes;
 	}
 

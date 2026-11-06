@@ -540,6 +540,18 @@ xssSanitizationTests =
             , test "allows hash fragment" <| \_ ->
                 VirtualDom.noJavaScriptUri "#section"
                     |> Expect.equal "#section"
+            , test "blocks tab-obfuscated javascript: uri" <| \_ ->
+                VirtualDom.noJavaScriptUri "\tjava\tSCRIPT:alert(1)"
+                    |> Expect.equal ""
+            , test "blocks javascript: uri after leading spaces" <| \_ ->
+                VirtualDom.noJavaScriptUri "  javascript:alert(1)"
+                    |> Expect.equal ""
+            , test "blocks vbscript: uri" <| \_ ->
+                VirtualDom.noJavaScriptUri "vbscript:msgbox(1)"
+                    |> Expect.equal ""
+            , test "keeps data:text/html (only script schemes)" <| \_ ->
+                VirtualDom.noJavaScriptUri "data:text/html,x"
+                    |> Expect.equal "data:text/html,x"
             ]
         , describe "noJavaScriptOrHtmlUri"
             [ test "allows normal url" <| \_ ->
@@ -554,6 +566,38 @@ xssSanitizationTests =
             , test "allows data:image/png" <| \_ ->
                 String.startsWith "data:image/png" (VirtualDom.noJavaScriptOrHtmlUri "data:image/png;base64,abc")
                     |> Expect.equal True
+            , test "blocks data:text/html in any case and with parameters" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "DATA:Text/HTML;charset=utf-8,<script>alert(1)</script>"
+                    |> Expect.equal ""
+            , test "blocks data:application/xhtml+xml" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "data:application/xhtml+xml,x"
+                    |> Expect.equal ""
+            , test "blocks data:image/svg+xml" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "data:image/svg+xml,<svg onload=alert(1)/>"
+                    |> Expect.equal ""
+            , test "blocks base64 data:image/svg+xml" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "data:image/svg+xml;base64,PHN2Zy8+"
+                    |> Expect.equal ""
+            , test "blocks data:text/xml and data:application/xml" <| \_ ->
+                ( VirtualDom.noJavaScriptOrHtmlUri "data:text/xml,x"
+                , VirtualDom.noJavaScriptOrHtmlUri "data:application/xml,x"
+                )
+                    |> Expect.equal ( "", "" )
+            , test "keeps data:font/woff2" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "data:font/woff2;base64,AAAA"
+                    |> Expect.equal "data:font/woff2;base64,AAAA"
+            , test "blocks vbscript: uri" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "vbscript:msgbox(1)"
+                    |> Expect.equal ""
+            , test "blocks file: uri" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "file:///etc/passwd"
+                    |> Expect.equal ""
+            , test "keeps a value that is not a uri" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "Label"
+                    |> Expect.equal "Label"
+            , test "keeps a relative path" <| \_ ->
+                VirtualDom.noJavaScriptOrHtmlUri "/images/a.png"
+                    |> Expect.equal "/images/a.png"
             ]
         , describe "noScript"
             [ test "allows normal tag" <| \_ ->
