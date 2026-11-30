@@ -224,6 +224,14 @@ var node = F3(function(tag, factList, kidList)
 	return A4(nodeNS, undefined, tag, factList, kidList);
 });
 
+// Shared with other FFI files (browser.js builds the <body> vnode of
+// Browser.document / Browser.application with it). The compiler re-exports only
+// top-level `_Module_name` declarations across FFI files (to globalThis in the
+// ESM build, out of the IIFE in the classic one); `node` itself is reachable
+// only as VirtualDomFFI.node, so without this alias browser.js threw
+// "ReferenceError: _VirtualDom_node is not defined" on the first draw.
+var _VirtualDom_node = node;
+
 
 
 // ============================================================================
@@ -1398,9 +1406,15 @@ function _VirtualDom_render(vNode, eventNode)
 	// Skip if the existing text node was marked as translated — overwriting
 	// textContent would destroy the translation and re-create the child node,
 	// losing the __translated flag on any existing tNode.
+	//
+	// Only for NON-EMPTY text: `textContent = ""` creates no Text node at all,
+	// so the tNode would hold `__domNode: null` and the next patch of that text
+	// (or a redraw of it, or a block template cloned from this node) would
+	// dereference null. An empty text goes through createTextNode, which always
+	// yields a real (empty) Text node.
 	var tNodeKids;
 	var existingFirstChild = domNode.firstChild;
-	if (tag === __2_NODE && kids.length === 1 && kids[0].$ === __2_TEXT
+	if (tag === __2_NODE && kids.length === 1 && kids[0].$ === __2_TEXT && kids[0].__text !== ''
 		&& !(existingFirstChild && existingFirstChild.__translated))
 	{
 		domNode.textContent = kids[0].__text;
@@ -1418,7 +1432,25 @@ function _VirtualDom_render(vNode, eventNode)
 		}
 	}
 
+	_VirtualDom_syncSelect(domNode, vNode.__facts);
+
 	return { __domNode: domNode, __kids: tNodeKids };
+}
+
+
+/**
+ * A <select>'s `value` / `selectedIndex` can only pick an option that is
+ * already in it, but facts are applied before the children are rendered (on
+ * create) or patched (on update). Re-apply them once the options are in place.
+ * The `in` checks keep this to two property lookups for every other element.
+ */
+function _VirtualDom_syncSelect(domNode, facts)
+{
+	if (('value' in facts || 'selectedIndex' in facts) && domNode.localName === 'select')
+	{
+		if ('value' in facts && domNode.value !== facts.value) { domNode.value = facts.value; }
+		if ('selectedIndex' in facts && domNode.selectedIndex !== facts.selectedIndex) { domNode.selectedIndex = facts.selectedIndex; }
+	}
 }
 
 
@@ -1506,8 +1538,16 @@ function _VirtualDom_applyFacts(domNode, eventNode, facts)
 			case 'a__1_STYLE': case 'a__1_EVENT': case 'a__1_ATTR': case 'a__1_ATTR_NS': continue;
 		}
 		var value = facts[key];
+		// `value` / `checked` are compared against the live DOM so a patch does
+		// not reset the caret of an input the user is typing in. That compare is
+		// only meaningful where the getter reads back what the setter wrote. An
+		// <option> without a value attribute reports its TEXT as its value (and
+		// "" while its children are not rendered yet), so `option [value ""]`
+		// used to be skipped and the browser then sent the label instead of "".
+		// Setting an option's value has no caret to protect: always write it.
 		!_VirtualDom_dangerousProperty(key)
-			&& ((key !== 'value' && key !== 'checked') || domNode[key] !== value)
+			&& ((key !== 'value' && key !== 'checked') || domNode[key] !== value
+				|| domNode.localName === 'option')
 			&& (domNode[key] = value);
 	}
 }
@@ -2348,6 +2388,8 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 
 			var newKidTNodes = _VirtualDom_updateTNodeKids(domNode, tNode.__kids, x.__kids, y.__kids, eventNode);
 			tNode.__kids = newKidTNodes;
+			// facts were applied before the kids; redo a select's value now
+			if (x.__facts !== y.__facts) { _VirtualDom_syncSelect(domNode, y.__facts); }
 			return tNode;
 
 		case __2_KEYED_NODE:
@@ -2365,6 +2407,8 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 
 			var newKidTNodes = _VirtualDom_updateTNodeKeyedKids(domNode, tNode.__kids, x.__kids, y.__kids, eventNode);
 			tNode.__kids = newKidTNodes;
+			// facts were applied before the kids; redo a select's value now
+			if (x.__facts !== y.__facts) { _VirtualDom_syncSelect(domNode, y.__facts); }
 			return tNode;
 
 		case __2_CUSTOM:
@@ -2868,8 +2912,49 @@ function _VirtualDom_hydrateHelp(domNode, vNode, eventNode)
 
 	for (var i = 0, j = 0; i < kids.length && j < childNodes.length; i++, j++)
 	{
-		tNodeKids[i] = _VirtualDom_hydrateHelp(childNodes[j], isKeyed ? kids[i].b : kids[i], eventNode);
+		var kidVNode = isKeyed ? kids[i].b : kids[i];
+		// Server HTML has no node for an empty text, also when it is not the
+		// last kid: `div [] [ text "", b [] [ text "x" ] ]` arrives as
+		// `<div><b>x</b></div>`, and next to other text the parser merges
+		// `"" ++ "a"` into one Text node "a" that belongs to the next kid.
+		// Pairing the empty text with that node shifts every later kid by one,
+		// so give it its own empty Text node. childNodes is live: childNodes[j]
+		// is then the new node.
+		var kidText = _VirtualDom_textVNode(kidVNode);
+		if (kidText && (childNodes[j].nodeType !== 3 || (kidText.__text === '' && childNodes[j].data !== '')))
+		{
+			domNode.insertBefore(_VirtualDom_doc.createTextNode(''), childNodes[j]);
+		}
+		tNodeKids[i] = _VirtualDom_hydrateHelp(childNodes[j], kidVNode, eventNode);
+	}
+
+	// Server HTML has no node for an empty text (`<span></span>` for
+	// `span [] [ text "" ]`). Render whatever the markup is missing so every
+	// tNode kid holds a real DOM node; a hole here crashed the first patch.
+	for (; i < kids.length; i++)
+	{
+		var missing = _VirtualDom_render(isKeyed ? kids[i].b : kids[i], eventNode);
+		tNodeKids[i] = missing;
+		domNode.appendChild(_VirtualDom_tNodeDomNode(missing));
 	}
 
 	return { __domNode: domNode, __kids: tNodeKids };
+}
+
+
+/**
+ * The TEXT vNode that vNode renders to (looking through lazy, block and
+ * tagger wrappers), or null when it renders anything else. Hydration uses it
+ * to spot empty texts the server markup has no node for.
+ */
+function _VirtualDom_textVNode(vNode)
+{
+	for (;;)
+	{
+		var tag = vNode.$;
+		if (tag === __2_TEXT) { return vNode; }
+		if (tag === __2_THUNK || tag === __2_BLOCK) { vNode = _VirtualDom_forceThunk(vNode); }
+		else if (tag === __2_TAGGER) { vNode = vNode.__node; }
+		else { return null; }
+	}
 }

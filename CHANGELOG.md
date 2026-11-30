@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+The public API is unchanged. Apps pick this up on their next `canopy make`
+(the cache entries `~/.canopy/packages/canopy/virtual-dom/1.0.5` and `1.0.6`
+are symlinks to this checkout).
+
+### Fixed
+
+- `Browser.document` and `Browser.application` threw
+  `ReferenceError: _VirtualDom_node is not defined` on their first draw in the
+  ESM build, so nothing rendered. canopy/browser builds the `<body>` vnode with
+  `_VirtualDom_node`; the classic bundle defines that name for every
+  `@name` function of `VirtualDomFFI`, the ESM build only shares top-level
+  `_VirtualDom_*` declarations. `virtual-dom.js` now declares
+  `var _VirtualDom_node = node;`, which both builds share.
+- `span [] [ text "" ]` rendered no Text node (the single-text-child fast
+  path used `textContent = ""`). Patching that text later threw a
+  `TypeError` and stopped the app from redrawing. The same missing node broke
+  a text -> element redraw and `block2`/`block3` rows whose first row had an
+  empty text. Empty text now always gets a real (empty) Text node.
+- `option [ value "" ] [ text "—" ]` rendered without a `value`, so choosing
+  it reported `"—"`. An option's `value` is now always written.
+- `select [ value "b" ] [ ... ]` now selects `"b"` on first render, and when a
+  patch adds the option and sets the value together; the value is re-applied
+  after the options are in place.
+- SSR hydration (`hydrate`) renders kids missing from the server markup (such
+  as an empty text) instead of leaving a hole that crashed the first patch.
+
 ## 1.0.6
 
 The public API is unchanged. Applications that pin `1.0.5` exactly keep the

@@ -1,6 +1,7 @@
 module DiffTestHelper exposing
     ( Container
     , renderToContainer
+    , renderSharedNode
     , updateInContainer
     , getChildCount
     , getChildTag
@@ -52,6 +53,14 @@ The container holds the rendered DOM tree and can be inspected or updated.
 renderToContainer : VirtualDom.Node msg -> Container
 renderToContainer =
     DiffTestHelperFFI.renderToContainer
+
+
+{-| Render an empty element built by the `_VirtualDom_node` global that other
+FFI files (canopy/browser) call, instead of through `VirtualDom.node`.
+-}
+renderSharedNode : String -> Container
+renderSharedNode =
+    DiffTestHelperFFI.renderSharedNode
 
 
 {-| Apply a diff/patch update to a previously rendered container. Takes the old

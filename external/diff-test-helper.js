@@ -53,6 +53,20 @@ function _DTH_listToArray(list) {
 
 
 /**
+ * Render an empty element built through the shared `_VirtualDom_node` global,
+ * the way browser.js builds the <body> of Browser.document/application. Uses
+ * the bare global (not this file's import of VirtualDom), so the test fails
+ * with a ReferenceError if virtual-dom.js stops sharing it with other FFI files.
+ *
+ * @canopy-type String -> Container
+ * @name renderSharedNode
+ */
+function renderSharedNode(tag) {
+    return renderToContainer(_VirtualDom_node(tag)(_List_Nil)(_List_Nil));
+}
+
+
+/**
  * Render a VirtualDom.Node into a fresh container div appended to document.body.
  * Returns the container element.
  *

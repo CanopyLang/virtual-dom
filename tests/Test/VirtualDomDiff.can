@@ -15,9 +15,11 @@ import VirtualDom
 import Json.Encode as Encode
 import Maybe exposing (Maybe(..), map2)
 import String
+import List
 import DiffTestHelper exposing
     ( Container
     , renderToContainer
+    , renderSharedNode
     , updateInContainer
     , getChildCount
     , getChildTag
@@ -52,6 +54,7 @@ main =
         , nonKeyedKidsTests
         , keyedFastPathTests
         , keyedLISReorderTests
+        , createEdgeCaseTests
         ]
 
 
@@ -1616,4 +1619,245 @@ keyedLISReorderTests =
                 , \c -> getChildText c 4 |> Expect.equal (Just "beta")
                 ]
                 updated
+        ]
+
+
+
+-- 10. CREATE-PATH EDGE CASES (regressions)
+--
+-- The single-text-child fast path used `textContent = ""`, which creates no
+-- Text node, so an empty text child had a null DOM reference and the next
+-- patch of it threw. Property facts compared against the live DOM skipped
+-- `option [ value "" ]` (an option reports its text as its value), and a
+-- select's `value` was applied before its options existed.
+
+
+option : List (VirtualDom.Attribute msg) -> List (VirtualDom.Node msg) -> VirtualDom.Node msg
+option =
+    VirtualDom.node "option"
+
+
+select : List (VirtualDom.Attribute msg) -> List (VirtualDom.Node msg) -> VirtualDom.Node msg
+select =
+    VirtualDom.node "select"
+
+
+value : String -> VirtualDom.Attribute msg
+value v =
+    VirtualDom.property "value" (Encode.string v)
+
+
+blockRow : String -> String -> VirtualDom.Node msg
+blockRow label t =
+    VirtualDom.node "p" [] [ VirtualDom.node "b" [] [ text label ], VirtualDom.node "i" [] [ text t ] ]
+
+
+blockRows : String -> VirtualDom.Node msg
+blockRows t =
+    div [] (List.map (\label -> VirtualDom.block2 blockRow label t) [ "", "x", "" ])
+
+
+createEdgeCaseTests : Test
+createEdgeCaseTests =
+    describe "Create-path edge cases"
+        [ test "_VirtualDom_node is shared with other FFI files" <| \_ ->
+            renderSharedNode "body"
+                |> getRootTag
+                |> Expect.equal (Just "body")
+
+        , test "sole empty text child gets a real Text node" <| \_ ->
+            renderToContainer (span [] [ text "" ])
+                |> getChildCount
+                |> Expect.equal 1
+
+        , test "sole empty text child can be patched to content" <| \_ ->
+            let
+                oldNode =
+                    span [] [ text "" ]
+
+                newNode =
+                    span [] [ text "abc" ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            Expect.all
+                [ \c -> getTextContent c |> Expect.equal "abc"
+                , \c -> getChildCount c |> Expect.equal 1
+                ]
+                updated
+
+        , test "sole empty text child patched to content and back" <| \_ ->
+            let
+                a =
+                    span [] [ text "" ]
+
+                b =
+                    span [] [ text "abc" ]
+
+                c1 =
+                    renderToContainer a
+
+                c2 =
+                    updateInContainer c1 a b
+
+                c3 =
+                    updateInContainer c2 b a
+
+                c4 =
+                    updateInContainer c3 a b
+            in
+            getTextContent c4
+                |> Expect.equal "abc"
+
+        , test "sole empty text child replaced by an element" <| \_ ->
+            let
+                oldNode =
+                    div [] [ text "" ]
+
+                newNode =
+                    div [] [ span [] [ text "el" ] ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getInnerHTML updated
+                |> Expect.equal "<span>el</span>"
+
+        , test "keyed child with sole empty text can be patched" <| \_ ->
+            let
+                oldNode =
+                    keyedDiv [] [ ( "k", span [] [ text "" ] ) ]
+
+                newNode =
+                    keyedDiv [] [ ( "k", span [] [ text "abc" ] ) ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getInnerHTML updated
+                |> Expect.equal "<span>abc</span>"
+
+        , test "lazy node with sole empty text can be patched" <| \_ ->
+            let
+                fn =
+                    \t -> span [] [ text t ]
+
+                oldNode =
+                    div [] [ VirtualDom.lazy fn "" ]
+
+                newNode =
+                    div [] [ VirtualDom.lazy fn "abc" ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getInnerHTML updated
+                |> Expect.equal "<span>abc</span>"
+
+        , test "block rows whose template has an empty text render and patch" <| \_ ->
+            let
+                updated =
+                    updateInContainer (renderToContainer (blockRows "")) (blockRows "") (blockRows "abc")
+            in
+            getInnerHTML updated
+                |> Expect.equal "<p><b></b><i>abc</i></p><p><b>x</b><i>abc</i></p><p><b></b><i>abc</i></p>"
+
+        , test "option value empty string is set on create" <| \_ ->
+            renderToContainer (option [ value "" ] [ text "—" ])
+                |> (\c -> ( getDomAttribute c "value", getDomProperty c "value" ))
+                |> Expect.equal ( Just "", Just "" )
+
+        , test "option value patched to empty string" <| \_ ->
+            let
+                oldNode =
+                    option [ value "x" ] [ text "—" ]
+
+                newNode =
+                    option [ value "" ] [ text "—" ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getDomProperty updated "value"
+                |> Expect.equal (Just "")
+
+        , test "select value picks its option on create" <| \_ ->
+            renderToContainer
+                (select [ value "b" ]
+                    [ option [ value "a" ] [ text "A" ]
+                    , option [ value "b" ] [ text "B" ]
+                    ]
+                )
+                |> (\c -> getDomProperty c "value")
+                |> Expect.equal (Just "b")
+
+        , test "select value picks an option added in the same patch" <| \_ ->
+            let
+                oldNode =
+                    select [ value "" ] []
+
+                newNode =
+                    select [ value "b" ]
+                        [ option [ value "a" ] [ text "A" ]
+                        , option [ value "b" ] [ text "B" ]
+                        ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getDomProperty updated "value"
+                |> Expect.equal (Just "b")
+
+        , test "select value picks an option loaded in a later patch with the same value" <| \_ ->
+            let
+                oldNode =
+                    select [ VirtualDom.attribute "id" "s", value "b" ] []
+
+                newNode =
+                    select [ VirtualDom.attribute "id" "s", value "b" ]
+                        [ option [ value "a" ] [ text "A" ]
+                        , option [ value "b" ] [ text "B" ]
+                        ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getDomProperty updated "value"
+                |> Expect.equal (Just "b")
+
+        , test "keyed select keeps its value when the selected option is replaced" <| \_ ->
+            -- The selected option's DOM node is removed and a new one with the
+            -- same value is inserted; the browser then selects the first option.
+            -- The unchanged value fact must win once the children are patched.
+            let
+                oldNode =
+                    VirtualDom.keyedNode "select"
+                        [ value "b" ]
+                        [ ( "a", option [ value "a" ] [ text "A" ] )
+                        , ( "b1", option [ value "b" ] [ text "B" ] )
+                        ]
+
+                newNode =
+                    VirtualDom.keyedNode "select"
+                        [ value "b" ]
+                        [ ( "a", option [ value "a" ] [ text "A" ] )
+                        , ( "b2", option [ value "b" ] [ text "B" ] )
+                        ]
+
+                updated =
+                    updateInContainer (renderToContainer oldNode) oldNode newNode
+            in
+            getDomProperty updated "value"
+                |> Expect.equal (Just "b")
+
+        , test "input value empty string on create stays empty" <| \_ ->
+            renderToContainer (input [ value "" ] [])
+                |> (\c -> getDomProperty c "value")
+                |> Expect.equal (Just "")
+
+        , test "checkbox checked False on create is unchecked" <| \_ ->
+            renderToContainer (input [ VirtualDom.attribute "type" "checkbox", VirtualDom.property "checked" (Encode.bool False) ] [])
+                |> (\c -> getDomProperty c "checked")
+                |> Expect.equal (Just "false")
         ]
