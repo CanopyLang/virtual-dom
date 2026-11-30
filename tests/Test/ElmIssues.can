@@ -95,6 +95,22 @@ tests1 =
             ]
             "show(1); fire(root(),'click'); return msgs"
             |> Expect.equal "x2"
+    , test "virtual-dom 103/166: a focused input inside map is removed" <| \_ ->
+        play
+            [ div [] [ VirtualDom.map bang (div [] [ onBlurInput ]) ]
+            , div [] [ VirtualDom.map bang (div [] []) ]
+            , div [] []
+            ]
+            "$('input').focus(); show(1); show(2); return root().innerHTML + msgs.filter(function(m){return m!=='blur!'})"
+            |> Expect.equal ""
+    , test "virtual-dom 103/166: a tagger changes when a focused input is removed" <| \_ ->
+        play
+            [ div [] [ VirtualDom.map bang (onBlurInput) ]
+            , div [] [ VirtualDom.map (\m -> m ++ "?") (button [] []) ]
+            , div [] [ text "end" ]
+            ]
+            "$('input').focus(); show(1); show(2); return root().innerHTML"
+            |> Expect.equal "end"
     , test "a new outer tagger reaches through an unchanged inner one" <| \_ ->
         play
             [ div [] [ VirtualDom.map (\m -> m ++ "1") (div [] [ VirtualDom.map bang (VirtualDom.lazy lazyButton "x") ]) ]
@@ -701,6 +717,11 @@ radio name isChecked =
         , VirtualDom.property "name" (Encode.string name)
         ]
         []
+
+
+onBlurInput : Node String
+onBlurInput =
+    input [ VirtualDom.on "blur" (Normal (Decode.succeed "blur")) ] []
 
 
 option : String -> Node String
