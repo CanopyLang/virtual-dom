@@ -476,6 +476,17 @@ tests5 =
             ]
             "return root().value"
             |> Expect.equal "150"
+    , test "html 236: the step of a range after its value" <| \_ ->
+        play
+            [ input [ VirtualDom.attribute "type" "range", value "0.3", VirtualDom.attribute "step" "0.1", VirtualDom.attribute "max" "1" ] []
+            ]
+            "return root().value"
+            |> Expect.equal "0.3"
+    , test "virtual-dom 110: a lazy root that changes its tag, then its kids" <| \_ ->
+        play
+            [ VirtualDom.lazy lazyRoot 0, VirtualDom.lazy lazyRoot 1, VirtualDom.lazy lazyRoot 2, VirtualDom.lazy lazyRoot 3 ]
+            "show(1); var s=root().outerHTML; show(2); s+=root().outerHTML; show(3); return s+root().outerHTML"
+            |> Expect.equal "<p>1</p><p>2</p><h4>3</h4>"
     , test "virtual-dom 157: selection is set on the new value" <| \_ ->
         play
             [ input [ value "" ] []
@@ -671,6 +682,11 @@ constButton =
 lazyInput : String -> Node String
 lazyInput v =
     input [ value v ] []
+
+
+lazyRoot : Int -> Node String
+lazyRoot n =
+    VirtualDom.node (if modBy 3 n == 0 then "h4" else "p") [] [ text (String.fromInt n) ]
 
 
 lazyMapped : String -> Node String
