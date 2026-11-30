@@ -1,0 +1,753 @@
+module Test.ElmIssues exposing (main)
+
+{-| Bugs reported for Elm's virtual DOM, and cases close to them. A number in a
+test name is an issue of elm/virtual-dom.
+-}
+
+import Basics exposing (..)
+import Expect
+import Json.Decode as Decode
+import Json.Encode as Encode
+import List
+import Play exposing (play, playHydrated)
+import String
+import Test exposing (BrowserTest, Test, describe, inBrowser, test)
+import VirtualDom exposing (Handler(..), Node, text)
+
+
+main : BrowserTest
+main =
+    inBrowser
+        [ describe "Events" tests0
+        , describe "Taggers" tests1
+        , describe "Keyed nodes" tests2
+        , describe "DOM changed by others" tests3
+        , describe "Page translation" tests4
+        , describe "Attributes and properties" tests5
+        , describe "Script injection" tests6
+        , describe "Blocks" tests7
+        , describe "Hydration" hydration
+        ]
+
+
+tests0 : List Test
+tests0 =
+    [ test "virtual-dom 119: currentTarget is the element with the handler" <| \_ ->
+        play
+            [ div [] [ button [ VirtualDom.on "click" (Normal (Decode.at [ "currentTarget", "tagName" ] Decode.string)) ] [ b [] [ text "x" ] ] ]
+            ]
+            "fire($('b'),'click'); return msgs"
+            |> Expect.equal "BUTTON"
+    , test "handlers work inside a shadow root" <| \_ ->
+        play
+            [ button [ onClick "hit" ] [ text "x" ]
+            ]
+            "var h=document.createElement('div'); box.appendChild(h); h.attachShadow({mode:'open'}).appendChild(root()); fire(root(),'click'); return msgs"
+            |> Expect.equal "hit"
+    , test "handlers work on a node that was moved out of the body" <| \_ ->
+        play
+            [ button [ onClick "hit" ] [ text "x" ]
+            ]
+            "var el=root(); document.createElement('div').appendChild(el); fire(el,'click'); return msgs"
+            |> Expect.equal "hit"
+    , test "another listener that stops propagation does not hide the event" <| \_ ->
+        play
+            [ button [ onClick "hit" ] [ text "x" ]
+            ]
+            "box.addEventListener('click',function(e){e.stopPropagation()}); fire(root(),'click'); return msgs"
+            |> Expect.equal "hit"
+    , test "an inner handler that stops propagation stops outer handlers" <| \_ ->
+        play
+            [ div [ onClick "outer" ] [ button [ VirtualDom.on "click" (MayStopPropagation (Decode.succeed ( "inner", True ))) ] [] ]
+            ]
+            "fire($('button'),'click'); return msgs"
+            |> Expect.equal "inner"
+    , test "a changed handler is used, a removed one is gone" <| \_ ->
+        play
+            [ button [ onClick "a" ] []
+            , button [ onClick "b" ] []
+            , button [] []
+            ]
+            "fire(root(),'click'); show(1); fire(root(),'click'); show(2); fire(root(),'click'); return msgs"
+            |> Expect.equal "a,b"
+    , test "one event reaches one handler once when two apps run" <| \_ ->
+        play
+            [ button [ onClick "a" ] []
+            ]
+            "fire(root(),'click'); fire(root(),'click'); return msgs"
+            |> Expect.equal "a,a"
+    , test "change of handler kind keeps one listener" <| \_ ->
+        play
+            [ button [ onClick "a" ] []
+            , button [ VirtualDom.on "click" (MayPreventDefault (Decode.succeed ( "b", True ))) ] []
+            ]
+            "show(1); fire(root(),'click'); return msgs"
+            |> Expect.equal "b"
+    ]
+
+
+tests1 : List Test
+tests1 =
+    [ test "virtual-dom 171: a new tagger around an unchanged lazy node is used" <| \_ ->
+        play
+            [ VirtualDom.map (\m -> m ++ "1") (VirtualDom.lazy lazyButton "x")
+            , VirtualDom.map (\m -> m ++ "2") (VirtualDom.lazy lazyButton "x")
+            ]
+            "show(1); fire(root(),'click'); return msgs"
+            |> Expect.equal "x2"
+    , test "a new outer tagger reaches through an unchanged inner one" <| \_ ->
+        play
+            [ div [] [ VirtualDom.map (\m -> m ++ "1") (div [] [ VirtualDom.map bang (VirtualDom.lazy lazyButton "x") ]) ]
+            , div [] [ VirtualDom.map (\m -> m ++ "2") (div [] [ VirtualDom.map bang (VirtualDom.lazy lazyButton "x") ]) ]
+            ]
+            "show(1); fire($('button'),'click'); return msgs"
+            |> Expect.equal "x!2"
+    , test "a new tagger around a constant node is used" <| \_ ->
+        play
+            [ VirtualDom.map (\m -> m ++ "1") constButton
+            , VirtualDom.map (\m -> m ++ "2") constButton
+            ]
+            "show(1); fire(root(),'click'); return msgs"
+            |> Expect.equal "c2"
+    , test "nested taggers apply inside out" <| \_ ->
+        play
+            [ VirtualDom.map (\m -> m ++ "3") (VirtualDom.map (\m -> m ++ "2") (VirtualDom.map (\m -> m ++ "1") constButton))
+            ]
+            "fire(root(),'click'); return msgs"
+            |> Expect.equal "c123"
+    , test "keyed rows keep their own tagger when they move" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", VirtualDom.map (\m -> m ++ "a1") (VirtualDom.lazy lazyButton "x") ), ( "b", VirtualDom.map (\m -> m ++ "b1") (VirtualDom.lazy lazyButton "x") ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "b", VirtualDom.map (\m -> m ++ "b2") (VirtualDom.lazy lazyButton "x") ), ( "a", VirtualDom.map (\m -> m ++ "a2") (VirtualDom.lazy lazyButton "x") ) ]
+            ]
+            "show(1); root().querySelectorAll('button').forEach(function(x){fire(x,'click')}); return msgs"
+            |> Expect.equal "xb2,xa2"
+    , test "a controlled input in lazy inside map is kept in sync" <| \_ ->
+        play
+            [ VirtualDom.map bang (VirtualDom.lazy lazyInput "v")
+            , VirtualDom.map bang (VirtualDom.lazy lazyInput "v")
+            ]
+            "root().value='typed'; show(1); return root().value"
+            |> Expect.equal "v"
+    , test "a controlled input in map inside lazy is kept in sync" <| \_ ->
+        play
+            [ VirtualDom.lazy lazyMapped "v"
+            , VirtualDom.lazy lazyMapped "v"
+            ]
+            "$('input').value='typed'; show(1); return $('input').value"
+            |> Expect.equal "v"
+    , test "a constant value is kept in sync" <| \_ ->
+        play
+            [ input [ value "v" ] []
+            , input [ value "v" ] []
+            ]
+            "root().value='typed'; show(1); return root().value"
+            |> Expect.equal "v"
+    ]
+
+
+tests2 : List Test
+tests2 =
+    [ test "a changed key gives a fresh element" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ), ( "d", li [] [ text "d" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "x", li [] [ text "x" ] ), ( "c", li [] [ text "c" ] ), ( "d", li [] [ text "d" ] ) ]
+            ]
+            "var o=root().children[1]; show(1); return (root().children[1]===o)+root().textContent"
+            |> Expect.equal "falseaxcd"
+    , test "replacing all keys gives fresh elements" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ), ( "d", li [] [ text "d" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "e", li [] [ text "e" ] ), ( "f", li [] [ text "f" ] ), ( "g", li [] [ text "g" ] ), ( "h", li [] [ text "h" ] ) ]
+            ]
+            "var o=[].slice.call(root().children); show(1); return o.some(function(x){return x.isConnected})+root().textContent"
+            |> Expect.equal "falseefgh"
+    , test "a focused input with a changed key loses its typed text" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", input [] [] ), ( "b", li [] [] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "z", input [] [] ), ( "b", li [] [] ) ]
+            ]
+            "root().firstChild.value='typed'; show(1); return '['+root().firstChild.value+']'"
+            |> Expect.equal "[]"
+    , test "removing one from the front and replacing one in the middle" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ), ( "d", li [] [ text "d" ] ), ( "e", li [] [ text "e" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "b", li [] [ text "b" ] ), ( "x", li [] [ text "x" ] ), ( "d", li [] [ text "d" ] ), ( "e", li [] [ text "e" ] ) ]
+            ]
+            "var d=root().children[3]; var c=root().children[2]; show(1); return root().textContent+(root().children[2]===d)+(root().children[1]===c)"
+            |> Expect.equal "bxdetruefalse"
+    , test "virtual-dom 180: keys named like Object.prototype members" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "toString", li [] [ text "toString" ] ), ( "a", li [] [ text "a" ] ), ( "__proto__", li [] [ text "__proto__" ] ), ( "constructor", li [] [ text "constructor" ] ), ( "b", li [] [ text "b" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "constructor", li [] [ text "constructor" ] ), ( "__proto__", li [] [ text "__proto__" ] ), ( "hasOwnProperty", li [] [ text "hasOwnProperty" ] ) ]
+            ]
+            "show(1); var s=root().textContent; show(2); return s+' '+root().textContent"
+            |> Expect.equal "toStringa__proto__constructorb constructor__proto__hasOwnProperty"
+    , test "duplicate keys keep every kid" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "1" ] ), ( "a", li [] [ text "2" ] ), ( "b", li [] [ text "3" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "b", li [] [ text "3" ] ), ( "a", li [] [ text "1" ] ), ( "a", li [] [ text "2" ] ), ( "a", li [] [ text "4" ] ) ]
+            ]
+            "show(1); return root().textContent"
+            |> Expect.equal "3124"
+    , test "duplicate keys shrink" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "1" ] ), ( "a", li [] [ text "2" ] ), ( "a", li [] [ text "3" ] ), ( "b", li [] [ text "4" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "b", li [] [ text "4" ] ), ( "a", li [] [ text "1" ] ) ]
+            ]
+            "show(1); return root().textContent"
+            |> Expect.equal "41"
+    , test "keyed and plain nodes turn into each other in place" <| \_ ->
+        play
+            [ ul [] [ li [] [ text "1" ] ]
+            , VirtualDom.keyedNode "ul" [] [ ( "1", li [] [ text "1" ] ), ( "2", li [] [ text "2" ] ) ]
+            , ul [] [ li [] [ text "3" ] ]
+            ]
+            "var o=root().firstChild; show(1); var s=root().textContent; show(2); return s+root().textContent+(root().firstChild===o)"
+            |> Expect.equal "123true"
+    , test "nodes that stay are not touched" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ), ( "d", li [] [ text "d" ] ), ( "e", li [] [ text "e" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "d", li [] [ text "d" ] ), ( "c", li [] [ text "c" ] ), ( "b", li [] [ text "b" ] ), ( "e", li [] [ text "e" ] ) ]
+            ]
+            "var o=[].slice.call(root().children); show(1); return root().textContent+(root().children[0]===o[0])+(root().children[1]===o[3])"
+            |> Expect.equal "adcbetruetrue"
+    ]
+
+
+tests3 : List Test
+tests3 =
+    [ test "virtual-dom 182/186: a removed kid does not break a shrinking list" <| \_ ->
+        play
+            [ ul [] [ li [] [ text "1" ], li [] [ text "2" ], li [] [ text "3" ] ]
+            , ul [] [ li [] [ text "1" ] ]
+            ]
+            "root().lastChild.remove(); show(1); return root().textContent"
+            |> Expect.equal "1"
+    , test "a removed keyed kid does not break removal" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ) ]
+            ]
+            "root().firstChild.remove(); show(1); return root().textContent"
+            |> Expect.equal "bc"
+    , test "a wrapped keyed kid can be the anchor of an insert" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "c", li [] [ text "c" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ) ]
+            ]
+            "var w=document.createElement('ol'); root().appendChild(w); w.appendChild(root().children[1]); show(1); return root().textContent"
+            |> Expect.equal "abc"
+    , test "a wrapped keyed kid can be moved" <| \_ ->
+        play
+            [ VirtualDom.keyedNode "ul" [] [ ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ), ( "c", li [] [ text "c" ] ) ]
+            , VirtualDom.keyedNode "ul" [] [ ( "c", li [] [ text "c" ] ), ( "a", li [] [ text "a" ] ), ( "b", li [] [ text "b" ] ) ]
+            ]
+            "var w=document.createElement('ol'); root().appendChild(w); w.appendChild(root().children[2]); show(1); return root().textContent"
+            |> Expect.equal "cab"
+    , test "foreign kids at the end stay at the end" <| \_ ->
+        play
+            [ ul [] [ li [] [ text "1" ] ]
+            , ul [] [ li [] [ text "1" ], li [] [ text "2" ] ]
+            ]
+            "root().appendChild(document.createElement('hr')); show(1); return root().innerHTML"
+            |> Expect.equal "<li>1</li><li>2</li><hr>"
+    , test "foreign kids survive clearing" <| \_ ->
+        play
+            [ ul [] [ li [] [ text "1" ] ]
+            , ul [] []
+            ]
+            "root().appendChild(document.createElement('hr')); show(1); return root().innerHTML"
+            |> Expect.equal "<hr>"
+    , test "a kid moved elsewhere is removed" <| \_ ->
+        play
+            [ div [] [ b [] [ text "1" ] ]
+            , div [] []
+            ]
+            "box.appendChild($('b')); show(1); return box.textContent"
+            |> Expect.equal ""
+    , test "a foreign first kid does not shift the others" <| \_ ->
+        play
+            [ ul [] [ li [] [ text "1" ], li [] [ text "2" ] ]
+            , ul [] [ li [] [ text "a" ], li [] [ text "b" ] ]
+            ]
+            "root().prepend(document.createElement('hr')); show(1); return root().innerHTML"
+            |> Expect.equal "<hr><li>a</li><li>b</li>"
+    , test "a wrapped element is replaced inside its wrapper" <| \_ ->
+        play
+            [ div [] [ input [] [] ]
+            , div [] [ b [] [ text "x" ] ]
+            ]
+            "var w=document.createElement('i'); root().appendChild(w); w.appendChild($('input')); show(1); return root().innerHTML"
+            |> Expect.equal "<i><b>x</b></i>"
+    ]
+
+
+tests4 : List Test
+tests4 =
+    [ test "translated in place: the next text replaces it" <| \_ ->
+        play
+            [ p [] [ text "one" ]
+            , p [] [ text "two" ]
+            , p [] [ text "three" ]
+            ]
+            "root().firstChild.data='een'; show(1); var s=root().textContent; root().firstChild.data='twee'; show(2); return s+','+root().textContent"
+            |> Expect.equal "two,three"
+    , test "replaced by font elements: the next text replaces them" <| \_ ->
+        play
+            [ p [] [ text "one" ]
+            , p [] [ text "two" ]
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; root().replaceChild(f, root().firstChild); show(1); return root().innerHTML"
+            |> Expect.equal "two"
+    , test "text moved into a font element" <| \_ ->
+        play
+            [ p [] [ text "one" ]
+            , p [] [ text "two" ]
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; var t=root().firstChild; root().replaceChild(f,t); f.firstChild.textContent=''; f.firstChild.appendChild(t); t.data='een'; show(1); return root().innerHTML"
+            |> Expect.equal "two"
+    , test "unchanged text keeps its translation" <| \_ ->
+        play
+            [ div [] [ p [] [ text "one" ], b [] [ text "x" ] ]
+            , div [] [ p [] [ text "one" ], b [] [ text "y" ] ]
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; $('p').replaceChild(f,$('p').firstChild); show(1); return root().textContent"
+            |> Expect.equal "Ty"
+    , test "text next to elements goes back in place" <| \_ ->
+        play
+            [ p [] [ text "one", b [] [ text "B" ], text "three" ]
+            , p [] [ text "two", b [] [ text "B" ], text "four" ]
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; root().replaceChild(f,root().firstChild); root().replaceChild(f.cloneNode(true),root().lastChild); show(1); return root().innerHTML"
+            |> Expect.equal "two<b>B</b>four"
+    , test "translated text that is removed goes away" <| \_ ->
+        play
+            [ p [] [ text "one", b [] [ text "B" ] ]
+            , p [] []
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; root().replaceChild(f,root().firstChild); show(1); return '['+root().innerHTML+']'"
+            |> Expect.equal "[]"
+    , test "translated text that becomes an element" <| \_ ->
+        play
+            [ p [] [ text "one" ]
+            , p [] [ b [] [ text "B" ] ]
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; root().replaceChild(f,root().firstChild); show(1); return root().innerHTML"
+            |> Expect.equal "<b>B</b>"
+    , test "translated text next to a kid that is added" <| \_ ->
+        play
+            [ p [] [ text "one" ]
+            , p [] [ text "two", b [] [ text "B" ] ]
+            ]
+            "var f=document.createElement('font'); f.innerHTML='<font>T</font>'; root().replaceChild(f,root().firstChild); show(1); return root().innerHTML"
+            |> Expect.equal "two<b>B</b>"
+    , test "font elements of the view are left alone" <| \_ ->
+        play
+            [ p [] [ VirtualDom.node "font" [] [ text "one" ], b [] [ text "x" ] ]
+            , p [] [ VirtualDom.node "font" [] [ text "two" ], b [] [ text "y" ] ]
+            ]
+            "show(1); return root().innerHTML"
+            |> Expect.equal "<font>two</font><b>y</b>"
+    , test "edited contenteditable text is replaced" <| \_ ->
+        play
+            [ div [ VirtualDom.attribute "contenteditable" "true" ] [ text "one" ]
+            , div [ VirtualDom.attribute "contenteditable" "true" ] [ text "two" ]
+            ]
+            "root().firstChild.remove(); show(1); return root().textContent"
+            |> Expect.equal "two"
+    ]
+
+
+tests5 : List Test
+tests5 =
+    [ test "virtual-dom 141: an empty attribute name" <| \_ ->
+        play
+            [ p [ VirtualDom.attribute "" "x" ] [ text "ok" ]
+            ]
+            "return root().textContent"
+            |> Expect.equal "ok"
+    , test "an invalid attribute name" <| \_ ->
+        play
+            [ p [ VirtualDom.attribute "a b" "x" ] [ text "ok" ]
+            ]
+            "return root().textContent"
+            |> Expect.equal "ok"
+    , test "virtual-dom 106/173/181: type of a textarea" <| \_ ->
+        play
+            [ VirtualDom.node "textarea" [ VirtualDom.property "type" (Encode.string "x") ] []
+            ]
+            "return root().type"
+            |> Expect.equal "textarea"
+    , test "virtual-dom 172: className in SVG" <| \_ ->
+        play
+            [ VirtualDom.nodeNS "http://www.w3.org/2000/svg" "svg" [ VirtualDom.property "className" (Encode.string "x") ] []
+            , VirtualDom.nodeNS "http://www.w3.org/2000/svg" "svg" [] []
+            ]
+            "var c=root().getAttribute('class'); show(1); return c+root().hasAttribute('class')"
+            |> Expect.equal "xfalse"
+    , test "form of a button" <| \_ ->
+        play
+            [ button [ VirtualDom.property "form" (Encode.string "f") ] []
+            ]
+            "return root().getAttribute('form')"
+            |> Expect.equal "f"
+    , test "virtual-dom 169: a removed href property is gone" <| \_ ->
+        play
+            [ VirtualDom.node "a" [ VirtualDom.property "href" (Encode.string "/x") ] []
+            , VirtualDom.node "a" [] []
+            ]
+            "show(1); return root().hasAttribute('href')"
+            |> Expect.equal "false"
+    , test "a removed className property is gone" <| \_ ->
+        play
+            [ p [ VirtualDom.property "className" (Encode.string "x") ] []
+            , p [] []
+            ]
+            "show(1); return root().outerHTML"
+            |> Expect.equal "<p></p>"
+    , test "a removed boolean property is False" <| \_ ->
+        play
+            [ input [ VirtualDom.property "disabled" (Encode.bool True) ] []
+            , input [] []
+            ]
+            "show(1); return root().disabled"
+            |> Expect.equal "false"
+    , test "a removed value property empties the input" <| \_ ->
+        play
+            [ input [ value "x" ] []
+            , input [] []
+            ]
+            "show(1); return '['+root().value+']'"
+            |> Expect.equal "[]"
+    , test "virtual-dom 16: one attribute name in two namespaces" <| \_ ->
+        play
+            [ p [ VirtualDom.attributeNS "urn:a" "x" "1", VirtualDom.attributeNS "urn:b" "x" "2" ] []
+            ]
+            "return root().getAttributeNS('urn:a','x')+root().getAttributeNS('urn:b','x')"
+            |> Expect.equal "12"
+    , test "a removed namespaced attribute is gone" <| \_ ->
+        play
+            [ p [ VirtualDom.attributeNS "http://www.w3.org/1999/xlink" "xlink:href" "#a" ] []
+            , p [] []
+            ]
+            "show(1); return root().hasAttributeNS('http://www.w3.org/1999/xlink','href')"
+            |> Expect.equal "false"
+    , test "a property named like an Object.prototype member" <| \_ ->
+        play
+            [ p [] []
+            , p [ VirtualDom.property "toString" (Encode.string "x") ] []
+            ]
+            "show(1); return Object.keys(root()).indexOf('toString')>=0 || root().hasOwnProperty('toString')"
+            |> Expect.equal "true"
+    , test "virtual-dom 192: a checked radio joins its group first" <| \_ ->
+        play
+            [ div [] [ radio "g" False, radio "g" True ]
+            , div [] [ radio "h" True, radio "h" False ]
+            ]
+            "var s=root().lastChild.checked; show(1); return s+','+root().firstChild.checked+','+root().lastChild.checked"
+            |> Expect.equal "true,true,false"
+    , test "checked before name in the list of attributes" <| \_ ->
+        play
+            [ div [] [ radio "g" True, input [ VirtualDom.property "checked" (Encode.bool True), VirtualDom.property "name" (Encode.string "g"), VirtualDom.property "type" (Encode.string "radio") ] [] ]
+            ]
+            "return root().firstChild.checked+','+root().lastChild.checked"
+            |> Expect.equal "false,true"
+    , test "a range value above 100" <| \_ ->
+        play
+            [ input [ value "150", VirtualDom.attribute "type" "range", VirtualDom.property "max" (Encode.string "200") ] []
+            ]
+            "return root().value"
+            |> Expect.equal "150"
+    , test "virtual-dom 157: selection is set on the new value" <| \_ ->
+        play
+            [ input [ value "" ] []
+            , input [ VirtualDom.property "selectionStart" (Encode.int 1), VirtualDom.property "selectionEnd" (Encode.int 3), value "hello" ] []
+            ]
+            "show(1); return root().selectionStart+','+root().selectionEnd"
+            |> Expect.equal "1,3"
+    , test "selectionStart of a number input" <| \_ ->
+        play
+            [ input [ VirtualDom.attribute "type" "number", VirtualDom.property "selectionStart" (Encode.int 1) ] []
+            ]
+            "return root().tagName"
+            |> Expect.equal "INPUT"
+    , test "a read-only style name" <| \_ ->
+        play
+            [ p [ VirtualDom.style "length" "3" ] [ text "ok" ]
+            ]
+            "return root().textContent"
+            |> Expect.equal "ok"
+    , test "virtual-dom 185: kids of a template element" <| \_ ->
+        play
+            [ VirtualDom.node "template" [] [ b [] [ text "x" ] ]
+            , VirtualDom.node "template" [] [ b [] [ text "y" ], b [] [] ]
+            ]
+            "var s=root().content.textContent; show(1); return s+root().content.childNodes.length+root().content.textContent+root().childNodes.length"
+            |> Expect.equal "x2y0"
+    , test "a select value set together with its options" <| \_ ->
+        play
+            [ VirtualDom.node "select" [ value "b" ] [ option "a", option "b" ]
+            ]
+            "return root().value"
+            |> Expect.equal "b"
+    ]
+
+
+tests6 : List Test
+tests6 =
+    [ test "virtual-dom 190: the srcdoc attribute" <| \_ ->
+        play
+            [ VirtualDom.node "iframe" [ VirtualDom.attribute "srcdoc" "<b>x</b>" ] []
+            ]
+            "return root().hasAttribute('srcdoc')"
+            |> Expect.equal "false"
+    , test "the srcdoc attribute in capitals" <| \_ ->
+        play
+            [ VirtualDom.node "iframe" [ VirtualDom.attribute "SRCDOC" "<b>x</b>" ] []
+            ]
+            "return root().hasAttribute('srcdoc')"
+            |> Expect.equal "false"
+    , test "virtual-dom 191: the srcdoc property" <| \_ ->
+        play
+            [ VirtualDom.node "iframe" [ VirtualDom.property "srcdoc" (Encode.string "<b>x</b>") ] []
+            ]
+            "return root().hasAttribute('srcdoc')"
+            |> Expect.equal "false"
+    , test "the outerHTML property" <| \_ ->
+        play
+            [ div [] [ p [] [] ]
+            , div [] [ p [ VirtualDom.property "outerHTML" (Encode.string "<b></b>") ] [] ]
+            ]
+            "show(1); return root().innerHTML"
+            |> Expect.equal "<p></p>"
+    , test "the innerHTML property" <| \_ ->
+        play
+            [ p [ VirtualDom.property "innerHTML" (Encode.string "<b></b>") ] []
+            ]
+            "return root().innerHTML"
+            |> Expect.equal ""
+    , test "a script element with a prefix" <| \_ ->
+        play
+            [ VirtualDom.nodeNS "http://www.w3.org/2000/svg" "svg:script" [] []
+            ]
+            "return root().localName"
+            |> Expect.equal "p"
+    , test "an event handler attribute" <| \_ ->
+        play
+            [ p [ VirtualDom.attribute "ONCLICK" "x" ] []
+            ]
+            "return root().hasAttribute('onclick')"
+            |> Expect.equal "false"
+    , test "a javascript link" <| \_ ->
+        play
+            [ VirtualDom.node "a" [ VirtualDom.attribute "href" " java\nscript:alert(1)" ] []
+            ]
+            "return root().getAttribute('href')"
+            |> Expect.equal ""
+    ]
+
+
+tests7 : List Test
+tests7 =
+    [ test "inner attributes of every row are its own" <| \_ ->
+        play
+            [ ul [] [ VirtualDom.block2 blockRow "A" "1", VirtualDom.block2 blockRow "A" "2", VirtualDom.block2 blockRow "A" "3", VirtualDom.block2 blockRow "B" "4" ]
+            ]
+            "return [].map.call(root().querySelectorAll('b'),function(x){return x.className+x.style.color}).join()"
+            |> Expect.equal "A1red,A2red,A3red,B4blue"
+    , test "rows of another shape" <| \_ ->
+        play
+            [ ul [] [ VirtualDom.block2 blockShape "x" 0, VirtualDom.block2 blockShape "y" 1, VirtualDom.block2 blockShape "z" 2, VirtualDom.block2 blockShape "w" 3 ]
+            ]
+            "return root().textContent+root().querySelectorAll('i').length"
+            |> Expect.equal "xyzw2"
+    , test "every row has its handlers" <| \_ ->
+        play
+            [ ul [] [ VirtualDom.block2 blockRow "A" "1", VirtualDom.block2 blockRow "A" "2", VirtualDom.block2 blockRow "A" "3", VirtualDom.block2 blockRow "B" "4" ]
+            ]
+            "root().querySelectorAll('b').forEach(function(x){fire(x,'click')}); return msgs"
+            |> Expect.equal "1,2,3,4"
+    , test "rows are patched" <| \_ ->
+        play
+            [ ul [] [ VirtualDom.block2 blockRow "A" "1", VirtualDom.block2 blockRow "A" "2", VirtualDom.block2 blockRow "A" "3", VirtualDom.block2 blockRow "B" "4" ]
+            , ul [] [ VirtualDom.block2 blockRow "C" "1", VirtualDom.block2 blockRow "A" "2", VirtualDom.block2 blockRow "A" "3", VirtualDom.block2 blockRow "B" "9" ]
+            ]
+            "show(1); return root().textContent+root().querySelector('b').className"
+            |> Expect.equal "1239C1"
+    , test "input values in rows" <| \_ ->
+        play
+            [ ul [] [ VirtualDom.block2 blockInput "a" (), VirtualDom.block2 blockInput "b" (), VirtualDom.block2 blockInput "c" () ]
+            ]
+            "return [].map.call(root().querySelectorAll('input'),function(x){return x.value})"
+            |> Expect.equal "a,b,c"
+    , test "taggers in rows" <| \_ ->
+        play
+            [ ul [] [ VirtualDom.block2 blockMapped "a" (), VirtualDom.block2 blockMapped "b" (), VirtualDom.block2 blockMapped "c" () ]
+            ]
+            "root().querySelectorAll('button').forEach(function(x){fire(x,'click')}); return msgs"
+            |> Expect.equal "ca,cb,cc"
+    ]
+
+
+hydration : List Test
+hydration =
+    [ test "neighbouring texts" <| \_ ->
+        playHydrated
+            "<p>ab</p>"
+            [ p [] [ text "a", text "b" ]
+            , p [] [ text "x", text "y" ]
+            ]
+            "show(1); return box.textContent"
+            |> Expect.equal "xy"
+    , test "an empty text between texts" <| \_ ->
+        playHydrated
+            "<p>ab</p>"
+            [ p [] [ text "a", text "", text "b" ]
+            , p [] [ text "x", text "-", text "y" ]
+            ]
+            "show(1); return box.textContent"
+            |> Expect.equal "x-y"
+    , test "another text than the server sent" <| \_ ->
+        playHydrated
+            "<p>old</p>"
+            [ p [] [ text "new" ]
+            ]
+            "return box.textContent"
+            |> Expect.equal "new"
+    , test "handlers" <| \_ ->
+        playHydrated
+            "<p><b>x</b></p>"
+            [ p [] [ b [ onClick "hit" ] [ text "x" ] ]
+            ]
+            "box.querySelector('b').click(); return msgs"
+            |> Expect.equal "hit"
+    , test "no extra attributes are left" <| \_ ->
+        playHydrated
+            "<p><b>x</b></p>"
+            [ p [] [ b [] [ text "x" ] ]
+            ]
+            "return box.innerHTML"
+            |> Expect.equal "<p><b>x</b></p>"
+    ]
+
+
+
+-- VIEWS
+
+
+bang : String -> String
+bang msg =
+    msg ++ "!"
+
+
+lazyButton : String -> Node String
+lazyButton msg =
+    button [ onClick msg ] []
+
+
+constButton : Node String
+constButton =
+    button [ onClick "c" ] []
+
+
+lazyInput : String -> Node String
+lazyInput v =
+    input [ value v ] []
+
+
+lazyMapped : String -> Node String
+lazyMapped v =
+    div [] [ VirtualDom.map bang (div [] [ input [ value v ] [] ]) ]
+
+
+blockRow : String -> String -> Node String
+blockRow kind n =
+    li []
+        [ b
+            [ VirtualDom.attribute "class" (kind ++ n)
+            , VirtualDom.style "color" (if kind == "A" then "red" else "blue")
+            , onClick n
+            ]
+            [ text n ]
+        ]
+
+
+blockShape : String -> Int -> Node String
+blockShape label n =
+    if modBy 2 n == 0 then
+        li [] [ text label ]
+
+    else
+        li [] [ VirtualDom.node "i" [] [ text label ] ]
+
+
+blockInput : String -> () -> Node String
+blockInput v _ =
+    li [] [ input [ value v ] [] ]
+
+
+blockMapped : String -> () -> Node String
+blockMapped v _ =
+    li [] [ VirtualDom.map (\msg -> msg ++ v) constButton ]
+
+
+radio : String -> Bool -> Node String
+radio name isChecked =
+    input
+        [ VirtualDom.attribute "type" "radio"
+        , VirtualDom.property "checked" (Encode.bool isChecked)
+        , VirtualDom.property "name" (Encode.string name)
+        ]
+        []
+
+
+option : String -> Node String
+option v =
+    VirtualDom.node "option" [ value v ] [ text v ]
+
+
+onClick : String -> VirtualDom.Attribute String
+onClick msg =
+    VirtualDom.on "click" (Normal (Decode.succeed msg))
+
+
+value : String -> VirtualDom.Attribute String
+value v =
+    VirtualDom.property "value" (Encode.string v)
+
+
+div : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+div =
+    VirtualDom.node "div"
+
+
+p : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+p =
+    VirtualDom.node "p"
+
+
+b : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+b =
+    VirtualDom.node "b"
+
+
+ul : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+ul =
+    VirtualDom.node "ul"
+
+
+li : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+li =
+    VirtualDom.node "li"
+
+
+button : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+button =
+    VirtualDom.node "button"
+
+
+input : List (VirtualDom.Attribute String) -> List (Node String) -> Node String
+input =
+    VirtualDom.node "input"

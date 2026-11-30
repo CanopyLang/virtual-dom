@@ -653,15 +653,7 @@ lazyTests =
 
 -- TRANSLATION REGRESSION TESTS
 --
--- These tests verify the structural invariants that the translation-detection
--- code in _VirtualDom_updateTNode relies on. The actual DOM-preservation
--- behavior (preserving browser-translated text) requires a live browser and
--- cannot be verified in a pure structural test runner.
---
--- What the translation fix does: when `domNode.data !== x.__text` after a
--- text diff, the code sets `domNode.__translated = true` instead of
--- clobbering the translated content. The fast-path in _VirtualDom_render
--- skips `textContent =` when the existing child has `__translated = true`.
+-- The behaviour in the real DOM is tested in Test.ElmIssues.
 
 
 translationRegressionTests : Test

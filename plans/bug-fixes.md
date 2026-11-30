@@ -1,5 +1,8 @@
 # canopy/virtual-dom — Bug Fixes
 
+Everything reproducible from the elm/virtual-dom issue list is fixed and covered
+by `tests/Test/ElmIssues.can`, including translation and the keyed diff below.
+
 From lydell/elm-safe-virtual-dom and elm-janitor. All production-proven.
 
 ---
@@ -19,14 +22,14 @@ From lydell/elm-safe-virtual-dom and elm-janitor. All production-proven.
 
 ## Page Translation Support (HIGH)
 
-- [ ] **Support Google Translate, Firefox Translate, Safari Translate.** (No upstream issue — affects all Elm apps)
+- [x] **Support Google Translate, Firefox Translate, Safari Translate.** (No upstream issue — affects all Elm apps)
   Google Translate removes text nodes and inserts `<font>` tags. Firefox mutates text in-place. Safari replaces text nodes.
   Detection: check if `domNode.parentNode` exists and if `domNode.data` matches expected text.
   When translation detected: set `_VirtualDom_everTranslated = true`, re-render ALL text nodes in the parent element (removing `<font>` artifacts), and switch to full text node replacement (instead of in-place `domNode.data = text`) to work around a Chrome race condition where updating text during translation fetch produces stale translated text.
 
 ## Html.Keyed Improvements (MEDIUM)
 
-- [ ] **Implement forward+backward+swap keyed diffing algorithm.** (elm/virtual-dom#175, #178, #183, #180)
+- [x] **Implement forward+backward keyed diffing algorithm.** (elm/virtual-dom#175, #178, #183, #180)
   Stock Elm uses a "one lookahead" approach. New algorithm: (1) forward scan matching keys, (2) backward scan, (3) swap detection, (4) move remainder using `kidsMap` for O(1) lookup.
 - [ ] **Use `Element.prototype.moveBefore` API** (shipped in Chrome/Firefox) to move keyed elements without resetting scroll position, animations, iframe state, or video playback. Feature-detect with fallback to `insertBefore`.
 - [ ] **Handle duplicate keys gracefully** by appending a postfix (`_elmW6BL`) during virtual node construction and building a `__kidsMap` dictionary alongside `__kids` array.

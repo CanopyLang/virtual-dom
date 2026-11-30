@@ -8,6 +8,26 @@ are symlinks to this checkout).
 
 ### Fixed
 
+- All elm/virtual-dom issues that could be reproduced: 83 regression tests in
+  `tests/Test/ElmIssues.can`, of which the previous code failed 56. Among them:
+  messages of the wrong type under `Html.map` and `lazy`, keyed lists with
+  duplicate keys, extensions and translators that change the DOM, `checked` and
+  radio groups, removed properties, namespaced attributes with the same name,
+  names on `Object.prototype`, `template` content, and `javascript:`, `srcdoc`
+  and `outerHTML` injection.
+- A node with a new key is always a new element; the previous code reused the
+  element of another key, with its focus, scroll position and animations.
+
+### Changed
+
+- Events are attached directly instead of delegated to the document, so
+  `stopPropagation` and the order of capturing and bubbling are as in the DOM.
+- Keyed lists: common prefix and suffix, then a longest increasing subsequence,
+  so the fewest nodes are moved.
+- The server markup no longer needs `data-canopy` markers to hydrate.
+
+### Fixed earlier
+
 - `Browser.document` and `Browser.application` threw
   `ReferenceError: _VirtualDom_node is not defined` on their first draw in the
   ESM build, so nothing rendered. canopy/browser builds the `<body>` vnode with

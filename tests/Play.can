@@ -1,0 +1,26 @@
+module Play exposing (play, playHydrated)
+
+{-| Show views in the real DOM under the control of a test script. See
+`external/play.js` for what a script can use.
+-}
+
+import List
+import String
+import VirtualDom
+
+foreign import javascript "external/play.js" as PlayFFI
+
+
+{-| Render the first view, run the script and return its result.
+-}
+play : List (VirtualDom.Node String) -> String -> String
+play =
+    PlayFFI.play
+
+
+{-| Hydrate server-rendered HTML with the first view, run the script and return
+its result.
+-}
+playHydrated : String -> List (VirtualDom.Node String) -> String -> String
+playHydrated =
+    PlayFFI.playHydrated

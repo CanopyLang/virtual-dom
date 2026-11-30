@@ -22,15 +22,6 @@ function _VirtualDom_divertHrefToApp_current() { return _VirtualDom_divertHrefTo
 
 var _VirtualDom_doc = typeof document !== 'undefined' ? document : {};
 
-var _VirtualDom_nextMarkerId = 0;
-var _VirtualDom_MARKER = 'data-canopy';
-
-// Controls whether data-canopy markers are stamped during _VirtualDom_render.
-// Markers are only needed by the debugger (virtualize) and SSR hydration.
-// They are false by default so normal rendering (Browser.sandbox/application
-// without SSR) skips ~8000+ setAttribute calls per 1000-row Create.
-// Set to true before calling _VirtualDom_hydrate for SSR scenarios.
-var _VirtualDom_stampMarkers = false;
 
 var _VirtualDom_JSON_SUCCEED = 0;
 
@@ -41,73 +32,31 @@ var __2_CUSTOM = 3;
 var __2_TAGGER = 4;
 var __2_THUNK = 5;
 var __2_BLOCK = 6;
-var _VirtualDom_blockIdCounter = 0;
-var _VirtualDom_blockTemplates = {};
+// <font> elements made by a view, as opposed to a page translator
+var _VirtualDom_treeFonts = new WeakSet();
 
-// Memoization cache for single-attribute facts objects (e.g. colMd1, colMd4).
-// Module-level constants always produce the same JS object → same organized
-// facts → safe to cache by identity. Eliminates per-row allocation + DOM writes
-// for static attributes when combined with the shapeVNode reference-equality
-// check in hydrateClone.
-var _VirtualDom_singleAttrFacts = new WeakMap();
+// view function of a block → its template, see _VirtualDom_renderBlock
+var _VirtualDom_blockTemplates = new WeakMap();
 
-// WeakMap-backed storage for DOM node → tNode tree and DOM node → event callbacks.
-// Using WeakMaps instead of expando properties (domNode.__canopyTree, domNode.canopyFs)
-// prevents V8 hidden-class transitions on DOM objects and allows the GC to collect
-// entries lazily in the background rather than during the next rAF after a clear().
-// This is the primary reason CLEAR was rank 14: 1999 nodes × 3 expandos each caused
-// GC pressure during the measurement window.
+// root DOM node → its tNode tree
 var _VirtualDom_treeMap = new WeakMap();
-var _VirtualDom_eventsMap = new WeakMap();
 
-// Event delegation: bubbling events are handled by a single root listener
-// rather than N per-element addEventListener calls. _VirtualDom_eventsMap
-// stores callbacks keyed by DOM node — the delegation handler just reads them on click.
-var _VirtualDom_delegationRoot = null;
-var _VirtualDom_delegatedListeners = {};
-var _VirtualDom_DELEGATABLE = {
-	click: 1, dblclick: 1, input: 1, change: 1,
-	keydown: 1, keyup: 1, keypress: 1, submit: 1
-};
+// how many nodes with a value, checked or selectedIndex were rendered so far
+var _VirtualDom_liveCount = 0;
 
-function _VirtualDom_initDelegation(rootDomNode)
+// Facts are looked up with `in` and enumerated with `for in`, so they must not
+// inherit the names on Object.prototype ("toString", "constructor", ...). A
+// constructor with an empty prototype keeps the objects in fast mode, which
+// Object.create(null) does not.
+function _VirtualDom_Facts() {}
+_VirtualDom_Facts.prototype = Object.create(null);
+var _VirtualDom_noFacts = new _VirtualDom_Facts();
+
+
+// The children of a <template> element live in its content fragment.
+function _VirtualDom_kidHost(domNode, tag)
 {
-	if (_VirtualDom_delegationRoot === rootDomNode) { return; }
-	_VirtualDom_delegationRoot = rootDomNode;
-	_VirtualDom_delegatedListeners = {};  // reset when root changes
-}
-
-function _VirtualDom_ensureDelegated(eventName)
-{
-	if (_VirtualDom_delegatedListeners[eventName]) { return; }
-	_VirtualDom_delegatedListeners[eventName] = true;
-	var root = _VirtualDom_delegationRoot || document.body;
-	root.addEventListener(eventName, function(event)
-	{
-		var el = event.target;
-		while (el && el !== root.parentNode)
-		{
-			var cbs = _VirtualDom_eventsMap.get(el);
-			if (cbs)
-			{
-				var cb = cbs[eventName];
-				if (cb)
-				{
-					cb(event);
-					// Honour stopPropagation: cancelBubble is set by the callback
-					// when the Elm handler fires MayStopPropagation.
-					if (event.cancelBubble) { return; }
-				}
-			}
-			el = el.parentElement;
-		}
-	}, false);
-}
-
-
-function _VirtualDom_appendChild(parent, child)
-{
-	parent.appendChild(child);
+	return tag === 'template' && domNode.content || domNode;
 }
 
 
@@ -395,326 +344,179 @@ function _VirtualDom_forceThunk(vNode)
 }
 
 /**
- * Walk vNode and a structurally-identical pre-cloned domNode in parallel.
- * Applies facts from vNode directly to cloned DOM nodes (no diff, no removes).
- * Returns the tNode for the cloned subtree.
- * Used by renderBlock for rows 2..n to avoid the buildTNode+updateTNode overhead:
- * clones have no event listeners, so we only need addEventListener, never remove.
+ * Render a block vnode by cloning a DOM template. The second render of a view
+ * function saves a deep clone of what it built; later renders clone that
+ * template in one native call and then fill in what differs.
+ *
+ * Views are free to return a different shape per call, so a clone is only used
+ * when the new vnode has exactly the structure of the template. Everything
+ * else renders the normal way.
  */
-function _VirtualDom_hydrateClone(domNode, vNode, shapeVNode, eventNode)
+function _VirtualDom_renderBlock(vNode, forcedVNode, eventNode)
 {
-	var tag = vNode.$;
+	var func = vNode.__refs[0];
+	var cached = _VirtualDom_blockTemplates.get(func);
 
-	if (tag === __2_THUNK || tag === __2_BLOCK)
+	if (cached && cached.__template && _VirtualDom_sameShape(cached.__shape, forcedVNode))
 	{
-		var shapeForced = shapeVNode ? _VirtualDom_forceThunk(shapeVNode) : null;
-		return _VirtualDom_hydrateClone(domNode, _VirtualDom_forceThunk(vNode), shapeForced, eventNode);
-	}
-
-	if (tag === __2_TEXT)
-	{
-		domNode.nodeValue = vNode.__text;
-		return { __domNode: domNode };
+		return _VirtualDom_hydrateClone(cached.__template.cloneNode(true), forcedVNode, cached.__shape, eventNode);
 	}
 
-	if (tag === __2_TAGGER)
-	{
-		var subNode = vNode.__node;
-		var tagger = vNode.__tagger;
-		while (subNode.$ === __2_TAGGER)
-		{
-			typeof tagger !== 'object'
-				? tagger = [tagger, subNode.__tagger]
-				: tagger.push(subNode.__tagger);
-			subNode = subNode.__node;
-		}
-		var subEventRoot = _VirtualDom_wrapEventNode(tagger, eventNode);
-		// Propagate shape through the tagger chain so that static facts on child
-		// elements (colMd1, colMd4, etc.) can still be skipped via reference equality.
-		// We advance shapeVNode through its own tagger layers to reach the same element.
-		var shapeChild = null;
-		if (shapeVNode && shapeVNode.$ === __2_TAGGER)
-		{
-			shapeChild = shapeVNode.__node;
-			while (shapeChild && shapeChild.$ === __2_TAGGER) { shapeChild = shapeChild.__node; }
-		}
-		var childTNode = _VirtualDom_hydrateClone(domNode, subNode, shapeChild, subEventRoot);
-		return { __tagger: tagger, __eventNode: subEventRoot, __child: childTNode };
-	}
+	var tNode = _VirtualDom_render(forcedVNode, eventNode);
 
-	// NODE / KEYED_NODE: skip applyFacts when facts are reference-equal to shape.
-	// Enabled by organizeFacts memoization: static single-attr facts (colMd1 etc.)
-	// always produce the same cached object → same reference → safe to skip.
-	if (!shapeVNode || vNode.__facts !== shapeVNode.__facts)
+	// A function seen once may be a closure that is never used again.
+	if (!cached)
 	{
-		_VirtualDom_applyFacts(domNode, eventNode, vNode.__facts);
+		_VirtualDom_blockTemplates.set(func, { __template: null, __shape: null });
 	}
-
-	var shapeKids = shapeVNode && shapeVNode.__kids;
-	var kids = vNode.__kids;
-	var tNodeKids;
-	if (tag === __2_NODE && kids.length === 1 && kids[0].$ === __2_TEXT)
+	else if (!cached.__template)
 	{
-		domNode.firstChild.nodeValue = kids[0].__text;
-		tNodeKids = [{ __domNode: domNode.firstChild }];
+		cached.__template = _VirtualDom_tNodeDomNode(tNode).cloneNode(true);
+		cached.__shape = forcedVNode;
 	}
-	else
-	{
-		tNodeKids = new Array(kids.length);
-		var kidDomNode = domNode.firstChild;
-		for (var i = 0; i < kids.length; i++)
-		{
-			var kidVNode = tag === __2_NODE ? kids[i] : kids[i].b;
-			var kidShapeVNode = shapeKids
-				? (tag === __2_NODE ? shapeKids[i] : shapeKids[i].b)
-				: null;
-			tNodeKids[i] = _VirtualDom_hydrateClone(kidDomNode, kidVNode, kidShapeVNode, eventNode);
-			kidDomNode = kidDomNode.nextSibling;
-		}
-	}
-	return { __domNode: domNode, __kids: tNodeKids, __hasLiveProps: false };
+	return tNode;
 }
 
 
-
-
-
 /**
- * Navigate a forced vNode tree by an array of kid indices.
- * Used by fastHydrate to read text/event values at pre-computed positions.
+ * Whether y has the structure of x: the same node types, tags, namespaces and
+ * number of children. Custom nodes hold state a clone cannot copy.
  */
-function _VirtualDom_navForcedVNode(vNode, path)
+function _VirtualDom_sameShape(x, y)
 {
-	for (var i = 0; i < path.length; i++)
+	x = _VirtualDom_forced(x);
+	y = _VirtualDom_forced(y);
+	var tag = x.$;
+	if (tag !== y.$ || tag === __2_CUSTOM) { return false; }
+	if (tag === __2_TEXT) { return true; }
+	if (tag === __2_TAGGER) { return _VirtualDom_sameShape(x.__node, y.__node); }
+
+	var xKids = x.__kids;
+	var yKids = y.__kids;
+	if (x.__tag !== y.__tag || x.__namespace !== y.__namespace || xKids.length !== yKids.length) { return false; }
+	for (var i = 0; i < xKids.length; i++)
 	{
-		var kids = vNode.__kids;
-		vNode = (vNode.$ === __2_KEYED_NODE) ? kids[path[i]].b : kids[path[i]];
+		if (!_VirtualDom_sameShape(
+			tag === __2_NODE ? xKids[i] : xKids[i].b,
+			tag === __2_NODE ? yKids[i] : yKids[i].b)) { return false; }
 	}
+	return true;
+}
+
+
+function _VirtualDom_forced(vNode)
+{
+	while (vNode.$ === __2_THUNK || vNode.$ === __2_BLOCK) { vNode = _VirtualDom_forceThunk(vNode); }
 	return vNode;
 }
 
 
 /**
- * Walk a forced vNode tree (already evaluated — no THUNK/BLOCK) to collect
- * positions of "live" nodes: TEXT nodes and nodes with event facts.
- * Also builds a tNodeSchema for instantiation without vNode traversal.
- *
- * Live nodes are collected in depth-first order so their indices match
- * the collection order in _VirtualDom_instantiateTNodeSchema.
- *
- * Sets lp.hasTagger = true if a TAGGER node is found; caller falls back to
- * hydrateClone in that case.
+ * Make a cloned template show vNode, and return its tNode. `shape` is the
+ * vnode the template was made of. A clone has the attributes and styles of the
+ * template but none of its listeners or properties.
  */
-function _VirtualDom_collectLivePaths(vNode, vPath, lp)
+function _VirtualDom_hydrateClone(domNode, vNode, shape, eventNode)
 {
-	var tag = vNode.$;
+	vNode = _VirtualDom_forced(vNode);
+	shape = _VirtualDom_forced(shape);
 
-	if (tag === __2_TEXT)
+	if (vNode.$ === __2_TEXT)
 	{
-		lp.texts.push(vPath);
-		return { isText: true, isLiveEvent: false };
+		if (vNode.__text !== shape.__text) { domNode.data = vNode.__text; }
+		return { __domNode: domNode };
 	}
 
-	if (tag === __2_TAGGER)
+	if (vNode.$ === __2_TAGGER)
 	{
-		lp.hasTagger = true;
-		return { isText: false, isLiveEvent: false, kids: [] };
+		var eventTNode = _VirtualDom_eventTNode(vNode, eventNode);
+		while (vNode.$ === __2_TAGGER) { vNode = vNode.__node; shape = shape.__node; }
+		eventTNode.__child = _VirtualDom_hydrateClone(domNode, vNode, shape, eventTNode.__eventNode);
+		return eventTNode;
 	}
 
-	// NODE or KEYED_NODE
+	_VirtualDom_adopt(domNode, vNode);
+
 	var facts = vNode.__facts;
-	var isLiveEvent = !!(facts && facts['a__1_EVENT']);
-	if (isLiveEvent)
+	if (facts !== shape.__facts)
 	{
-		lp.facts.push(vPath);
+		var factsDiff = _VirtualDom_diffFacts(shape.__facts, facts);
+		if (factsDiff)
+		{
+			factsDiff['a__1_EVENT'] = undefined;
+			_VirtualDom_applyFacts(domNode, eventNode, factsDiff);
+		}
 	}
+	if (facts['a__1_EVENT']) { _VirtualDom_applyEvents(domNode, eventNode, facts['a__1_EVENT']); }
+	_VirtualDom_applyProps(domNode, facts);
 
+	var keyed = vNode.$ === __2_KEYED_NODE;
 	var kids = vNode.__kids;
-	var kidSchemas = new Array(kids.length);
+	var shapeKids = shape.__kids;
+	var tNodeKids = new Array(kids.length);
+	var kidDomNode = _VirtualDom_kidHost(domNode, vNode.__tag).firstChild;
 	for (var i = 0; i < kids.length; i++)
 	{
-		var kidVNode = (tag === __2_NODE) ? kids[i] : kids[i].b;
-		kidSchemas[i] = _VirtualDom_collectLivePaths(kidVNode, vPath.concat([i]), lp);
+		tNodeKids[i] = _VirtualDom_hydrateClone(
+			kidDomNode,
+			keyed ? kids[i].b : kids[i],
+			keyed ? shapeKids[i].b : shapeKids[i],
+			eventNode
+		);
+		kidDomNode = kidDomNode.nextSibling;
 	}
-	return { isText: false, isLiveEvent: isLiveEvent, kids: kidSchemas };
+
+	_VirtualDom_syncSelect(domNode, facts);
+	return { __domNode: domNode, __kids: tNodeKids };
 }
 
 
 /**
- * Build a fresh tNode tree from a cloned DOM node and a pre-computed schema.
- * Navigates the DOM incrementally (firstChild / nextSibling), same as
- * hydrateClone, but without any vNode involvement.
- *
- * Simultaneously collects live DOM nodes into the provided arrays in
- * depth-first order, matching the order of lp.facts and lp.texts.
- * This avoids separate navDOM traversals for live path lookup.
+ * Whether a forced vNode holds controlled properties anywhere below it. The
+ * answer is kept on the vNode, so skipping an unchanged lazy node that has no
+ * inputs costs one property read.
  */
-function _VirtualDom_instantiateTNodeSchema(dom, schema, liveEventDoms, liveTextDoms)
+function _VirtualDom_hasLiveProps(vNode)
 {
-	if (schema.isText)
+	vNode = _VirtualDom_forced(vNode);
+	while (vNode.$ === __2_TAGGER) { vNode = _VirtualDom_forced(vNode.__node); }
+	if (vNode.$ !== __2_NODE && vNode.$ !== __2_KEYED_NODE) { return false; }
+	if (vNode.__live !== undefined) { return vNode.__live; }
+
+	var facts = vNode.__facts;
+	var live = 'value' in facts || 'checked' in facts || 'selectedIndex' in facts;
+	var kids = vNode.__kids;
+	for (var i = 0; !live && i < kids.length; i++)
 	{
-		liveTextDoms.push(dom);
-		return { __domNode: dom };
+		live = _VirtualDom_hasLiveProps(vNode.$ === __2_KEYED_NODE ? kids[i].b : kids[i]);
 	}
-	if (schema.isLiveEvent) { liveEventDoms.push(dom); }
-	var kidSchemas = schema.kids;
-	var tKids = new Array(kidSchemas.length);
-	var kidDom = dom.firstChild;
-	for (var i = 0; i < kidSchemas.length; i++)
-	{
-		tKids[i] = _VirtualDom_instantiateTNodeSchema(kidDom, kidSchemas[i], liveEventDoms, liveTextDoms);
-		kidDom = kidDom.nextSibling;
-	}
-	return { __domNode: dom, __kids: tKids, __hasLiveProps: false };
+	return vNode.__live = live;
 }
 
 
 /**
- * Fast hydration of a cloned DOM template using pre-computed live paths.
- * Replaces the full recursive hydrateClone for template cache hits when
- * livePaths have been pre-computed.
- *
- * Algorithm:
- * 1. Build tNode tree from schema AND collect live DOM nodes in one pass
- * 2. Check root facts (may be conditional on block args, e.g. selected row)
- * 3. Apply event facts using dom nodes collected in step 1
- * 4. Apply text values using dom nodes collected in step 1
- *
- * No separate navDOM calls — live DOM nodes are gathered during the single
- * incremental schema traversal, eliminating all extra DOM navigations.
- */
-function _VirtualDom_fastHydrate(clonedDom, forcedVNode, cached, eventNode)
-{
-	var lp = cached.livePaths;
-
-	// 1. Build tNode tree + collect live DOM nodes in one incremental pass.
-	// Reuse pre-allocated buffers (reset-by-length) to avoid per-row GC pressure.
-	var liveEventDoms = lp.liveEventBuf; liveEventDoms.length = 0;
-	var liveTextDoms = lp.liveTextBuf; liveTextDoms.length = 0;
-	var tNode = _VirtualDom_instantiateTNodeSchema(clonedDom, lp.tNodeSchema, liveEventDoms, liveTextDoms);
-
-	// 2. Handle root facts: may be conditional (e.g. tr class for selected row)
-	if (forcedVNode.__facts !== cached.shapeVNode.__facts)
-	{
-		_VirtualDom_applyFacts(clonedDom, eventNode, forcedVNode.__facts);
-	}
-
-	// 3. Apply dynamic event facts; DOM nodes already found in step 1
-	for (var i = 0; i < lp.facts.length; i++)
-	{
-		var vn = _VirtualDom_navForcedVNode(forcedVNode, lp.facts[i]);
-		_VirtualDom_applyFacts(liveEventDoms[i], eventNode, vn.__facts);
-	}
-
-	// 4. Apply text node values; DOM nodes already found in step 1
-	for (var i = 0; i < lp.texts.length; i++)
-	{
-		var vn = _VirtualDom_navForcedVNode(forcedVNode, lp.texts[i]);
-		liveTextDoms[i].nodeValue = vn.__text;
-	}
-
-	return tNode;
-}
-
-
-/**
- * Render a block vnode using template cloning for fast initial rendering.
- * The first render of a given view function proceeds normally (createElement)
- * and saves a deep DOM clone as a template. Subsequent renders clone that
- * template (one native C++ call) then hydrates the clone by walking the vNode
- * in parallel and applying facts directly (no diff, no removeEventListener),
- * replacing ~11 createElement + 8 appendChild calls per row with one cloneNode.
- *
- * Fast hydrator (3rd+ call): when livePaths is pre-computed and no TAGGER
- * nodes are present, uses fastHydrate instead of hydrateClone for ~2ms
- * savings per 1000 rows by avoiding redundant vNode traversal.
- */
-function _VirtualDom_renderBlock(vNode, forcedVNode, eventNode)
-{
-	var func = vNode.__refs[0];
-	if (!func._canopyBlockId) { func._canopyBlockId = ++_VirtualDom_blockIdCounter; }
-	var cached = _VirtualDom_blockTemplates[func._canopyBlockId];
-
-	if (!cached)
-	{
-		// First render: render normally and save the DOM structure as a template.
-		var tNode = _VirtualDom_render(forcedVNode, eventNode);
-		var dom = _VirtualDom_tNodeDomNode(tNode);
-		// Pre-compute live paths from the first row's vNode structure.
-		// TEXT nodes and nodes with event facts are always dynamic (per-row data).
-		// collectLivePaths returns the tNodeSchema and populates lp.facts/lp.texts.
-		// Pre-allocate reusable buffers (liveEventBuf, liveTextBuf) sized to match
-		// the number of live nodes; reset-by-length on each fastHydrate call instead
-		// of allocating fresh arrays, saving 2 GC-eligible allocations per row.
-		var lp = { facts: [], texts: [], hasTagger: false };
-		lp.tNodeSchema = _VirtualDom_collectLivePaths(forcedVNode, [], lp);
-		lp.liveEventBuf = new Array(lp.facts.length);
-		lp.liveTextBuf = new Array(lp.texts.length);
-		_VirtualDom_blockTemplates[func._canopyBlockId] = {
-			template: dom.cloneNode(true),
-			shapeVNode: forcedVNode,  // retained for static-facts skip
-			livePaths: lp.hasTagger ? null : lp  // null = fall back to hydrateClone
-		};
-		return tNode;
-	}
-
-	var clonedDom = cached.template.cloneNode(true);
-
-	// Fast path: use pre-computed live paths (no full vNode traversal).
-	if (cached.livePaths)
-	{
-		var tNode = _VirtualDom_fastHydrate(clonedDom, forcedVNode, cached, eventNode);
-		_VirtualDom_treeMap.set(clonedDom, tNode);
-		return tNode;
-	}
-
-	// Fallback: TAGGER present or livePaths unavailable — full hydrateClone.
-	var tNode = _VirtualDom_hydrateClone(clonedDom, forcedVNode, cached.shapeVNode, eventNode);
-	_VirtualDom_treeMap.set(clonedDom, tNode);
-	return tNode;
-}
-
-
-/**
- * Walk a vNode tree applying only "live" properties (value, checked,
- * selectedIndex) to the corresponding DOM nodes without triggering a full
- * re-render. Used when a lazy thunk short-circuits on unchanged refs so that
- * controlled inputs remain in sync with the current model even when the thunk
- * is skipped.
- * @param {Object} vNode - The virtual node to visit
- * @param {Object} tNode - The corresponding tNode with __domNode
+ * Write the controlled properties (value, checked, selectedIndex) of an
+ * unchanged vNode to the DOM. Used when a lazy node is skipped, so that
+ * controlled inputs stay in sync with the model.
  */
 function _VirtualDom_quickVisit(vNode, tNode)
 {
-	var tag = vNode.$;
-	if (tag === __2_THUNK || tag === __2_BLOCK)
-	{
-		vNode = _VirtualDom_forceThunk(vNode);
-		tag = vNode.$;
-	}
-	if (tag !== __2_NODE && tag !== __2_KEYED_NODE) { return; }
+	if (!_VirtualDom_hasLiveProps(vNode)) { return; }
+
+	vNode = _VirtualDom_forced(vNode);
+	while (vNode.$ === __2_TAGGER) { vNode = _VirtualDom_forced(vNode.__node); }
+	while (tNode.__child) { tNode = tNode.__child; }
 
 	var domNode = tNode.__domNode;
 	var facts = vNode.__facts;
-	if (facts)
-	{
-		// Properties live directly on `facts` (see _VirtualDom_organizeFacts); the
-		// a__1_* keys hold the other fact groups. (This used to read a nonexistent
-		// `__4_PROPS` macro, which threw a ReferenceError on every lazy skip.)
-		if ('value' in facts && domNode.value !== facts.value) { domNode.value = facts.value; }
-		if ('checked' in facts && domNode.checked !== facts.checked) { domNode.checked = facts.checked; }
-		if ('selectedIndex' in facts && domNode.selectedIndex !== facts.selectedIndex) { domNode.selectedIndex = facts.selectedIndex; }
-	}
+	if ('value' in facts && domNode.value !== facts.value) { domNode.value = facts.value; }
+	if ('checked' in facts && domNode.checked !== facts.checked) { domNode.checked = facts.checked; }
+	if ('selectedIndex' in facts && domNode.selectedIndex !== facts.selectedIndex) { domNode.selectedIndex = facts.selectedIndex; }
 
-	var vKids = tag === __2_KEYED_NODE
-		? vNode.__kids.map(function(k) { return k.b; })
-		: vNode.__kids;
-	var tKids = tNode.__kids;
-	if (!vKids || !tKids) { return; }
-	var len = Math.min(vKids.length, tKids.length);
-	for (var i = 0; i < len; i++)
+	var kids = vNode.__kids;
+	for (var i = 0; i < kids.length; i++)
 	{
-		_VirtualDom_quickVisit(vKids[i], tKids[i]);
+		_VirtualDom_quickVisit(vNode.$ === __2_KEYED_NODE ? kids[i].b : kids[i], tNode.__kids[i]);
 	}
 }
 
@@ -906,7 +708,8 @@ var on = F2(function(key, handler)
 	return {
 		$: 'a__1_EVENT',
 		__key: key,
-		__value: handler
+		__value: handler,
+		__facts: null
 	};
 });
 
@@ -924,7 +727,8 @@ var style = F2(function(key, value)
 	return {
 		$: 'a__1_STYLE',
 		__key: key,
-		__value: value
+		__value: value,
+		__facts: null
 	};
 });
 
@@ -943,7 +747,8 @@ var property = F2(function(key, value)
 	return {
 		$: 'a__1_PROP',
 		__key: key,
-		__value: value
+		__value: value,
+		__facts: null
 	};
 });
 
@@ -961,7 +766,8 @@ var attribute = F2(function(key, value)
 	return {
 		$: 'a__1_ATTR',
 		__key: key,
-		__value: value
+		__value: value,
+		__facts: null
 	};
 });
 
@@ -980,7 +786,8 @@ var attributeNS = F3(function(namespace, key, value)
 	return {
 		$: 'a__1_ATTR_NS',
 		__key: key,
-		__value: { __namespace: namespace, __value: value }
+		__value: { __namespace: namespace, __value: value },
+		__facts: null
 	};
 });
 
@@ -995,8 +802,8 @@ var attributeNS = F3(function(namespace, key, value)
 // ============================================================================
 
 
-var _VirtualDom_RE_script = /^script$/i;
-var _VirtualDom_RE_on_formAction = /^(on|formAction$)/i;
+var _VirtualDom_RE_script = /^(?:[^:]*:)?script$/i;
+var _VirtualDom_RE_on_formAction = /^(on|formAction$|srcdoc$)/i;
 
 
 /**
@@ -1035,7 +842,7 @@ function noOnOrFormAction(key)
  */
 function noInnerHtmlOrFormAction(key)
 {
-	return key == 'innerHTML' || key == 'formAction' || key == 'srcdoc' ? 'data-' + key : key;
+	return key == 'innerHTML' || key == 'outerHTML' || key == 'formAction' || key == 'srcdoc' ? 'data-' + key : key;
 }
 
 /**
@@ -1055,6 +862,7 @@ var _VirtualDom_SCRIPT_SCHEMES = ['javascript', 'vbscript'];
  */
 function _VirtualDom_uriScheme(value)
 {
+	if (value.indexOf(':') < 0) { return null; }
 	var cleaned = value.replace(/^[\u0000-\u0020]+/, '').replace(/[\t\n\r]/g, '');
 	var match = /^([a-z][a-z0-9+.\-]*):/i.exec(cleaned);
 	return match ? match[1].toLowerCase() : null;
@@ -1254,17 +1062,23 @@ var _VirtualDom_mapEventRecord = F2(function(func, record)
 
 function _VirtualDom_organizeFacts(factList)
 {
-	// Single-attribute fast path: module-level constants like colMd1 are always
-	// the same JS object, so their organized facts can be cached by identity.
-	// Detection: factList.b is truthy (cons exists) but factList.b.b is falsy (nil).
-	var singleAttr = (factList.b && !factList.b.b) ? factList.a : null;
-	if (singleAttr)
+	if (!factList.b) { return _VirtualDom_noFacts; }
+
+	// The facts of a single attribute are kept on it, so a constant attribute
+	// gives the same facts every time and patching skips them. A controlled
+	// property is left out: it has to be compared with the DOM every time.
+	var single = factList.b.b ? null : factList.a;
+	if (single)
 	{
-		var cached = _VirtualDom_singleAttrFacts.get(singleAttr);
-		if (cached) { return cached; }
+		if (single.__facts) { return single.__facts; }
+		if (single.$ === 'a__1_PROP'
+			&& (single.__key === 'value' || single.__key === 'checked' || single.__key === 'selectedIndex'))
+		{
+			single = null;
+		}
 	}
 
-	for (var facts = {}; factList.b; factList = factList.b) // WHILE_CONS
+	for (var facts = new _VirtualDom_Facts(); factList.b; factList = factList.b) // WHILE_CONS
 	{
 		var entry = factList.a;
 
@@ -1283,13 +1097,26 @@ function _VirtualDom_organizeFacts(factList)
 			continue;
 		}
 
-		var subFacts = facts[tag] || (facts[tag] = {});
+		// spelled out, because a computed key is slow in this hot loop
+		var subFacts =
+			tag === 'a__1_ATTR' ? facts['a__1_ATTR'] || (facts['a__1_ATTR'] = new _VirtualDom_Facts()) :
+			tag === 'a__1_EVENT' ? facts['a__1_EVENT'] || (facts['a__1_EVENT'] = new _VirtualDom_Facts()) :
+			tag === 'a__1_STYLE' ? facts['a__1_STYLE'] || (facts['a__1_STYLE'] = new _VirtualDom_Facts()) :
+			facts[tag] || (facts[tag] = new _VirtualDom_Facts());
+
+		// the same attribute name can be used in several namespaces
+		if (tag === 'a__1_ATTR_NS')
+		{
+			subFacts[value.__namespace + ' ' + key] = { __namespace: value.__namespace, __key: key, __value: value.__value };
+			continue;
+		}
+
 		(tag === 'a__1_ATTR' && key === 'class')
 			? _VirtualDom_addClass(subFacts, key, value)
 			: subFacts[key] = value;
 	}
 
-	if (singleAttr) { _VirtualDom_singleAttrFacts.set(singleAttr, facts); }
+	if (single) { single.__facts = facts; }
 	return facts;
 }
 
@@ -1340,9 +1167,18 @@ function _VirtualDom_render(vNode, eventNode)
 		var forcedVNode = _VirtualDom_forceThunk(vNode);
 		if (tag === __2_BLOCK)
 		{
+			if (_VirtualDom_hasLiveProps(forcedVNode)) { _VirtualDom_liveCount++; }
 			return _VirtualDom_renderBlock(vNode, forcedVNode, eventNode);
 		}
-		return _VirtualDom_render(forcedVNode, eventNode);
+		// remember here whether there are live props, so that the first skip of
+		// this thunk does not have to look for them
+		var liveBefore = _VirtualDom_liveCount;
+		var tNode = _VirtualDom_render(forcedVNode, eventNode);
+		if (forcedVNode.$ === __2_NODE || forcedVNode.$ === __2_KEYED_NODE)
+		{
+			forcedVNode.__live = _VirtualDom_liveCount !== liveBefore;
+		}
+		return tNode;
 	}
 
 	if (tag === __2_TEXT)
@@ -1353,27 +1189,14 @@ function _VirtualDom_render(vNode, eventNode)
 
 	if (tag === __2_TAGGER)
 	{
-		var subNode = vNode.__node;
-		var tagger = vNode.__tagger;
-
-		while (subNode.$ === __2_TAGGER)
-		{
-			typeof tagger !== 'object'
-				? tagger = [tagger, subNode.__tagger]
-				: tagger.push(subNode.__tagger);
-
-			subNode = subNode.__node;
-		}
-
-		var subEventRoot = _VirtualDom_wrapEventNode(tagger, eventNode);
-		var childTNode = _VirtualDom_render(subNode, subEventRoot);
-		return { __tagger: tagger, __eventNode: subEventRoot, __child: childTNode };
+		var eventTNode = _VirtualDom_eventTNode(vNode, eventNode);
+		eventTNode.__child = _VirtualDom_render(_VirtualDom_untagged(vNode), eventTNode.__eventNode);
+		return eventTNode;
 	}
 
 	if (tag === __2_CUSTOM)
 	{
 		var domNode = vNode.__render(vNode.__model);
-		if (domNode.setAttribute) { domNode.setAttribute(_VirtualDom_MARKER, _VirtualDom_nextMarkerId++); }
 		_VirtualDom_applyFacts(domNode, eventNode, vNode.__facts);
 		return { __domNode: domNode };
 	}
@@ -1384,55 +1207,25 @@ function _VirtualDom_render(vNode, eventNode)
 		? _VirtualDom_doc.createElementNS(vNode.__namespace, vNode.__tag)
 		: _VirtualDom_doc.createElement(vNode.__tag);
 
-	// Stamp marker for extension-safe DOM identification. Skipped in normal
-	// rendering (sandbox/application without SSR) to avoid ~8000 setAttribute
-	// calls per 1000-row Create. Enabled by _VirtualDom_stampMarkers for SSR.
-	if (_VirtualDom_stampMarkers)
-	{
-		domNode.setAttribute(_VirtualDom_MARKER, _VirtualDom_nextMarkerId++);
-	}
-
-	var _divertHref = _VirtualDom_divertHrefToApp_current();
-	if (_divertHref && vNode.__tag == 'a')
-	{
-		domNode.addEventListener('click', _divertHref(domNode));
-	}
-
+	_VirtualDom_adopt(domNode, vNode);
 	_VirtualDom_applyFacts(domNode, eventNode, vNode.__facts);
 
 	var kids = vNode.__kids;
-	// Fast path: single text-node child. Use textContent= instead of
-	// createTextNode + appendChild to halve the number of DOM API calls.
-	// Skip if the existing text node was marked as translated — overwriting
-	// textContent would destroy the translation and re-create the child node,
-	// losing the __translated flag on any existing tNode.
-	//
-	// Only for NON-EMPTY text: `textContent = ""` creates no Text node at all,
-	// so the tNode would hold `__domNode: null` and the next patch of that text
-	// (or a redraw of it, or a block template cloned from this node) would
-	// dereference null. An empty text goes through createTextNode, which always
-	// yields a real (empty) Text node.
-	var tNodeKids;
-	var existingFirstChild = domNode.firstChild;
-	if (tag === __2_NODE && kids.length === 1 && kids[0].$ === __2_TEXT && kids[0].__text !== ''
-		&& !(existingFirstChild && existingFirstChild.__translated))
+	var host = _VirtualDom_kidHost(domNode, vNode.__tag);
+	var tNodeKids = new Array(kids.length);
+	for (var i = 0; i < kids.length; i++)
 	{
-		domNode.textContent = kids[0].__text;
-		tNodeKids = [{ __domNode: domNode.firstChild }];
-	}
-	else
-	{
-		tNodeKids = new Array(kids.length);
-		for (var i = 0; i < kids.length; i++)
-		{
-			var kidVNode = tag === __2_NODE ? kids[i] : kids[i].b;
-			var kidTNode = _VirtualDom_render(kidVNode, eventNode);
-			tNodeKids[i] = kidTNode;
-			_VirtualDom_appendChild(domNode, _VirtualDom_tNodeDomNode(kidTNode));
-		}
+		var kidTNode = _VirtualDom_render(tag === __2_NODE ? kids[i] : kids[i].b, eventNode);
+		tNodeKids[i] = kidTNode;
+		host.appendChild(_VirtualDom_tNodeDomNode(kidTNode));
 	}
 
-	_VirtualDom_syncSelect(domNode, vNode.__facts);
+	var facts = vNode.__facts;
+	if (facts !== _VirtualDom_noFacts && ('value' in facts || 'checked' in facts || 'selectedIndex' in facts))
+	{
+		_VirtualDom_liveCount++;
+		_VirtualDom_syncSelect(domNode, facts);
+	}
 
 	return { __domNode: domNode, __kids: tNodeKids };
 }
@@ -1469,25 +1262,51 @@ function _VirtualDom_tNodeDomNode(tNode)
 
 
 /**
- * Wrap an eventNode (sendToApp function) with a tagger chain, producing
- * a new function that applies tagger transformations before dispatching.
+ * The tNode of a tagger chain. Its event node is created once and updated in
+ * place, so listeners below it always use the taggers of the latest view, also
+ * those in a lazy subtree that is skipped because nothing in it changed.
  */
-function _VirtualDom_wrapEventNode(tagger, eventNode)
+function _VirtualDom_eventTNode(vNode, eventNode)
 {
-	return function(msg, isSync) {
-		if (typeof tagger === 'function')
-		{
-			msg = tagger(msg);
-		}
-		else
-		{
-			for (var i = tagger.length; i--; )
-			{
-				msg = tagger[i](msg);
-			}
-		}
-		return eventNode(msg, isSync);
-	};
+	function send(msg, isSync)
+	{
+		var taggers = send.__taggers;
+		for (var i = taggers.length; i--; ) { msg = taggers[i](msg); }
+		return send.__parent(msg, isSync);
+	}
+	send.__taggers = _VirtualDom_taggers(vNode);
+	send.__parent = eventNode;
+	return { __eventNode: send, __child: undefined };
+}
+
+
+/** The taggers of a chain of tagger nodes, outermost first. */
+function _VirtualDom_taggers(vNode)
+{
+	var taggers = [];
+	for (; vNode.$ === __2_TAGGER; vNode = vNode.__node) { taggers.push(vNode.__tagger); }
+	return taggers;
+}
+
+
+/** What a chain of tagger nodes is wrapped around. */
+function _VirtualDom_untagged(vNode)
+{
+	while (vNode.$ === __2_TAGGER) { vNode = vNode.__node; }
+	return vNode;
+}
+
+
+/**
+ * Every element made from or matched with a vnode passes here. In a
+ * Browser.application, links are handed to the program.
+ */
+function _VirtualDom_adopt(domNode, vNode)
+{
+	if (vNode.__tag === 'font') { _VirtualDom_treeFonts.add(domNode); }
+	if (vNode.__tag !== 'a') { return; }
+	var divert = _VirtualDom_divertHrefToApp_current();
+	if (divert) { domNode.addEventListener('click', divert(domNode)); }
 }
 
 
@@ -1519,6 +1338,10 @@ function _VirtualDom_applyFacts(domNode, eventNode, facts)
 	// than a for...in loop when every element has exactly one fact (the benchmark
 	// common case). The for...in at the end handles plain props (rare).
 
+	// A radio button is unchecked before its name changes, or it would take the
+	// place of the checked one in the group it joins.
+	if (facts.checked === false && domNode.checked) { domNode.checked = false; }
+
 	var styles = facts['a__1_STYLE'];
 	if (styles) { _VirtualDom_applyStyles(domNode, styles); }
 
@@ -1531,25 +1354,87 @@ function _VirtualDom_applyFacts(domNode, eventNode, facts)
 	var attrsNS = facts['a__1_ATTR_NS'];
 	if (attrsNS) { _VirtualDom_applyAttrsNS(domNode, attrsNS); }
 
+	_VirtualDom_applyProps(domNode, facts);
+}
+
+
+/**
+ * Write plain properties. Controlled properties go last, in this order: a
+ * range clamps `value` to its `max`, a radio button joins its `name` group
+ * before it is `checked`, and a selection is set on the final text.
+ */
+var _VirtualDom_LATE_PROPS = ['value', 'checked', 'selectedIndex', 'selectionStart', 'selectionEnd'];
+
+function _VirtualDom_applyProps(domNode, facts)
+{
+	var late = false;
 	for (var key in facts)
 	{
 		switch (key)
 		{
 			case 'a__1_STYLE': case 'a__1_EVENT': case 'a__1_ATTR': case 'a__1_ATTR_NS': continue;
+			case 'value': case 'checked': case 'selectedIndex': case 'selectionStart': case 'selectionEnd':
+				late = true;
+				continue;
 		}
-		var value = facts[key];
-		// `value` / `checked` are compared against the live DOM so a patch does
-		// not reset the caret of an input the user is typing in. That compare is
-		// only meaningful where the getter reads back what the setter wrote. An
-		// <option> without a value attribute reports its TEXT as its value (and
-		// "" while its children are not rendered yet), so `option [value ""]`
-		// used to be skipped and the browser then sent the label instead of "".
-		// Setting an option's value has no caret to protect: always write it.
-		!_VirtualDom_dangerousProperty(key)
-			&& ((key !== 'value' && key !== 'checked') || domNode[key] !== value
-				|| domNode.localName === 'option')
-			&& (domNode[key] = value);
+		if (_VirtualDom_dangerousProperty(key)) { continue; }
+		facts[key] === undefined
+			? _VirtualDom_removeProp(domNode, key)
+			: _VirtualDom_setProp(domNode, key, facts[key]);
 	}
+
+	for (var i = 0; late && i < _VirtualDom_LATE_PROPS.length; i++)
+	{
+		var key = _VirtualDom_LATE_PROPS[i];
+		if (!(key in facts)) { continue; }
+		var value = facts[key];
+		if (value === undefined) { _VirtualDom_removeProp(domNode, key); continue; }
+		// Compared against the live DOM so a patch does not reset the caret of
+		// an input the user is typing in. An <option> without a value attribute
+		// reports its TEXT as its value, so `option [value ""]` is always
+		// written; it has no caret to protect.
+		if (domNode[key] !== value || domNode.localName === 'option') { _VirtualDom_setProp(domNode, key, value); }
+	}
+}
+
+
+/**
+ * Some properties cannot be assigned (`type` of a textarea, `form` of a
+ * button, `className` in SVG) and some reject a value (`selectionStart` of a
+ * number input). Those throw; the attribute is written instead so one bad
+ * property does not stop the whole view from being drawn.
+ */
+function _VirtualDom_setProp(domNode, key, value)
+{
+	try { domNode[key] = value; }
+	catch (e)
+	{
+		if (typeof value === 'string') { _VirtualDom_setAttr(domNode, _VirtualDom_propAttr(key), value); }
+	}
+}
+
+
+function _VirtualDom_removeProp(domNode, key)
+{
+	var type = typeof domNode[key];
+	_VirtualDom_setProp(domNode, key, type === 'string' ? '' : type === 'boolean' ? false : null);
+
+	// `href = ""` is a link to the current page, not "no link". Custom elements
+	// decide for themselves what their properties do.
+	if (key !== 'value' && domNode.localName.indexOf('-') < 0) { domNode.removeAttribute(_VirtualDom_propAttr(key)); }
+}
+
+
+function _VirtualDom_propAttr(key)
+{
+	return key === 'className' ? 'class' : key === 'htmlFor' ? 'for' : key.toLowerCase();
+}
+
+
+function _VirtualDom_setAttr(domNode, key, value)
+{
+	try { domNode.setAttribute(key, value); }
+	catch (e) { key && console.error('"' + key + '" is not a valid attribute name.'); }
 }
 
 
@@ -1574,9 +1459,17 @@ function _VirtualDom_applyStyles(domNode, styles)
 		}
 		else
 		{
-			domNodeStyle[key] = value;
+			_VirtualDom_setStyle(domNodeStyle, key, value);
 		}
 	}
+}
+
+
+
+function _VirtualDom_setStyle(domNodeStyle, key, value)
+{
+	try { domNodeStyle[key] = value; }
+	catch (e) { /* a read-only member such as "length" */ }
 }
 
 
@@ -1591,33 +1484,12 @@ function _VirtualDom_applyAttrs(domNode, attrs)
 	for (var key in attrs)
 	{
 		var value = attrs[key];
-		// Use IDL property for common attributes to avoid the overhead of
-		// setAttribute's generic attribute-set mechanism.
-		if (key === 'class')
-		{
-			// Skip the assignment entirely when both old and new are empty to
-			// avoid the setAttribute overhead on freshly-created elements where
-			// className is already "" (e.g. every non-selected row on Create).
-			if (typeof value !== 'undefined')
-			{
-				// SVG elements expose className as a read-only SVGAnimatedString:
-				// assigning it throws in strict mode, so they take setAttribute.
-				if (typeof domNode.className !== 'string') { domNode.setAttribute('class', value); }
-				else if (value || domNode.className) { domNode.className = value; }
-			}
-			else { domNode.removeAttribute('class'); }
-		}
-		else if (key === 'id')
-		{
-			if (typeof value !== 'undefined') { domNode.id = value; }
-			else { domNode.removeAttribute('id'); }
-		}
-		else
-		{
-			typeof value !== 'undefined'
-				? domNode.setAttribute(key, value)
-				: domNode.removeAttribute(key);
-		}
+		// an empty class on a new element is no class
+		if (key === 'class' && value === '' && !domNode.hasAttribute('class')) { continue; }
+
+		typeof value !== 'undefined'
+			? _VirtualDom_setAttr(domNode, key, value)
+			: domNode.removeAttribute(key);
 	}
 }
 
@@ -1636,9 +1508,12 @@ function _VirtualDom_applyAttrsNS(domNode, nsAttrs)
 		var namespace = pair.__namespace;
 		var value = pair.__value;
 
+		var name = pair.__key;
+
+		// removing takes the local name: "href", not "xlink:href"
 		typeof value !== 'undefined'
-			? domNode.setAttributeNS(namespace, key, value)
-			: domNode.removeAttributeNS(namespace, key);
+			? domNode.setAttributeNS(namespace, name, value)
+			: domNode.removeAttributeNS(namespace, name.slice(name.indexOf(':') + 1));
 	}
 }
 
@@ -1651,19 +1526,18 @@ function _VirtualDom_applyAttrsNS(domNode, nsAttrs)
 
 function _VirtualDom_applyEvents(domNode, eventNode, events)
 {
-	var allCallbacks = _VirtualDom_eventsMap.get(domNode);
-	if (!allCallbacks) { allCallbacks = {}; _VirtualDom_eventsMap.set(domNode, allCallbacks); }
+	var allCallbacks = domNode.__canopyEvents;
+	if (!allCallbacks) { allCallbacks = new _VirtualDom_Facts(); domNode.__canopyEvents = allCallbacks; }
 
 	for (var key in events)
 	{
 		var newHandler = events[key];
 		var oldCallback = allCallbacks[key];
-		var isDelegated = _VirtualDom_DELEGATABLE[key];
 
 		if (!newHandler)
 		{
 			allCallbacks[key] = undefined;
-			if (!isDelegated && oldCallback) { domNode.removeEventListener(key, oldCallback); }
+			if (oldCallback) { domNode.removeEventListener(key, oldCallback); }
 			continue;
 		}
 
@@ -1678,24 +1552,17 @@ function _VirtualDom_applyEvents(domNode, eventNode, events)
 				oldCallback.__eventNode = eventNode;
 				continue;
 			}
-			if (!isDelegated) { domNode.removeEventListener(key, oldCallback); }
+			domNode.removeEventListener(key, oldCallback);
 		}
 
 		var cb = _VirtualDom_makeCallback(eventNode, newHandler);
 		allCallbacks[key] = cb;
-		if (isDelegated)
-		{
-			_VirtualDom_ensureDelegated(key);   // no-op after first call per event type
-		}
-		else
-		{
-			domNode.addEventListener(key, cb,
-				_VirtualDom_passiveSupported
-				&& (_VirtualDom_toHandlerInt(newHandler) < 2
-					? _VirtualDom_passiveTrue
-					: _VirtualDom_passiveFalse)
-			);
-		}
+		domNode.addEventListener(key, cb,
+			_VirtualDom_passiveSupported
+			&& (_VirtualDom_toHandlerInt(newHandler) < 2
+				? _VirtualDom_passiveTrue
+				: _VirtualDom_passiveFalse)
+		);
 	}
 }
 
@@ -1905,7 +1772,7 @@ function _VirtualDom_makeCallback(eventNode, initialHandler)
 
 		// eventNode is a function (sendToApp or wrapped sendToApp) — call directly.
 		// No tagger chain walking needed; taggers are composed into eventNode
-		// via _VirtualDom_wrapEventNode.
+		// via _VirtualDom_eventTNode.
 		callback.__eventNode(message, stopPropagation);
 	}
 
@@ -1964,13 +1831,12 @@ function _VirtualDom_diffFacts(x, y, category)
 	// look for changes and removals
 	for (var xKey in x)
 	{
-		if (!Object.prototype.hasOwnProperty.call(x, xKey)) continue;
 		if (xKey === 'a__1_STYLE' || xKey === 'a__1_EVENT' || xKey === 'a__1_ATTR' || xKey === 'a__1_ATTR_NS')
 		{
-			var subDiff = _VirtualDom_diffFacts(x[xKey], y[xKey] || {}, xKey);
+			var subDiff = _VirtualDom_diffFacts(x[xKey], y[xKey] || _VirtualDom_noFacts, xKey);
 			if (subDiff)
 			{
-				diff = diff || {};
+				diff = diff || new _VirtualDom_Facts();
 				diff[xKey] = subDiff;
 			}
 			continue;
@@ -1979,18 +1845,15 @@ function _VirtualDom_diffFacts(x, y, category)
 		// remove if not in the new facts
 		if (!(xKey in y))
 		{
-			diff = diff || {};
+			diff = diff || new _VirtualDom_Facts();
 			diff[xKey] =
-				!category
-					? (typeof x[xKey] === 'string' ? '' : null)
-					:
 				(category === 'a__1_STYLE')
 					? ''
 					:
-				(category === 'a__1_EVENT' || category === 'a__1_ATTR')
+				(category !== 'a__1_ATTR_NS')
 					? undefined
 					:
-				{ __namespace: x[xKey].__namespace, __value: undefined };
+				{ __namespace: x[xKey].__namespace, __key: x[xKey].__key, __value: undefined };
 
 			continue;
 		}
@@ -2006,17 +1869,16 @@ function _VirtualDom_diffFacts(x, y, category)
 			continue;
 		}
 
-		diff = diff || {};
+		diff = diff || new _VirtualDom_Facts();
 		diff[xKey] = yValue;
 	}
 
 	// add new stuff
 	for (var yKey in y)
 	{
-		if (!Object.prototype.hasOwnProperty.call(y, yKey)) continue;
 		if (!(yKey in x))
 		{
-			diff = diff || {};
+			diff = diff || new _VirtualDom_Facts();
 			diff[yKey] = y[yKey];
 		}
 	}
@@ -2037,8 +1899,6 @@ function _VirtualDom_diffFacts(x, y, category)
 
 function _VirtualDom_applyPatches(rootDomNode, oldVirtualNode, newVirtualNode, eventNode)
 {
-	_VirtualDom_initDelegation(rootDomNode);
-
 	// newVirtualNode is what _VirtualDom_diff returned (just the new vnode)
 	var tNode = _VirtualDom_treeMap.get(rootDomNode);
 
@@ -2046,7 +1906,7 @@ function _VirtualDom_applyPatches(rootDomNode, oldVirtualNode, newVirtualNode, e
 	{
 		// First call — no tNode exists yet (e.g., initial virtualize path).
 		// Build a tNode from the existing DOM.
-		tNode = _VirtualDom_buildTNode(rootDomNode, oldVirtualNode);
+		tNode = _VirtualDom_buildTNode(rootDomNode, oldVirtualNode, eventNode);
 	}
 
 	var newTNode = _VirtualDom_updateTNode(tNode, oldVirtualNode, newVirtualNode, eventNode);
@@ -2061,13 +1921,13 @@ function _VirtualDom_applyPatches(rootDomNode, oldVirtualNode, newVirtualNode, e
  * where we need to bootstrap the tNode tree from pre-existing DOM
  * (e.g., after _VirtualDom_virtualize).
  */
-function _VirtualDom_buildTNode(domNode, vNode)
+function _VirtualDom_buildTNode(domNode, vNode, eventNode)
 {
 	var tag = vNode.$;
 
 	if (tag === __2_THUNK || tag === __2_BLOCK)
 	{
-		return _VirtualDom_buildTNode(domNode, _VirtualDom_forceThunk(vNode));
+		return _VirtualDom_buildTNode(domNode, _VirtualDom_forceThunk(vNode), eventNode);
 	}
 
 	if (tag === __2_TEXT)
@@ -2077,19 +1937,9 @@ function _VirtualDom_buildTNode(domNode, vNode)
 
 	if (tag === __2_TAGGER)
 	{
-		var subNode = vNode.__node;
-		var tagger = vNode.__tagger;
-
-		while (subNode.$ === __2_TAGGER)
-		{
-			typeof tagger !== 'object'
-				? tagger = [tagger, subNode.__tagger]
-				: tagger.push(subNode.__tagger);
-			subNode = subNode.__node;
-		}
-
-		var childTNode = _VirtualDom_buildTNode(domNode, subNode);
-		return { __tagger: tagger, __eventNode: undefined, __child: childTNode };
+		var eventTNode = _VirtualDom_eventTNode(vNode, eventNode);
+		eventTNode.__child = _VirtualDom_buildTNode(domNode, _VirtualDom_untagged(vNode), eventTNode.__eventNode);
+		return eventTNode;
 	}
 
 	if (tag === __2_CUSTOM)
@@ -2098,13 +1948,14 @@ function _VirtualDom_buildTNode(domNode, vNode)
 	}
 
 	// NODE or KEYED_NODE
+	_VirtualDom_adopt(domNode, vNode);
 	var kids = vNode.__kids;
 	var childNodes = domNode.childNodes;
 	var tNodeKids = new Array(kids.length);
 	for (var i = 0; i < kids.length && i < childNodes.length; i++)
 	{
 		var kidVNode = tag === __2_NODE ? kids[i] : kids[i].b;
-		tNodeKids[i] = _VirtualDom_buildTNode(childNodes[i], kidVNode);
+		tNodeKids[i] = _VirtualDom_buildTNode(childNodes[i], kidVNode, eventNode);
 	}
 
 	return { __domNode: domNode, __kids: tNodeKids };
@@ -2215,11 +2066,109 @@ function _VirtualDom_redrawTNode(domNode, vNode, eventNode)
 	var newTNode = _VirtualDom_render(vNode, eventNode);
 	var newDomNode = _VirtualDom_tNodeDomNode(newTNode);
 
-	if (parentNode && newDomNode !== domNode)
-	{
-		parentNode.replaceChild(newDomNode, domNode);
-	}
+	parentNode ? parentNode.replaceChild(newDomNode, domNode) : (_VirtualDom_lostKid = true);
 	return newTNode;
+}
+
+
+// Page translators replace Text nodes by <font> elements, and other scripts
+// remove nodes. A patch that touches such a node sets this flag; the parent
+// then puts its children back (see _VirtualDom_replant).
+var _VirtualDom_lostKid = false;
+
+
+function _VirtualDom_isLost(domNode)
+{
+	var parent = domNode.parentNode;
+	return !parent || parent.localName === 'font' && !_VirtualDom_treeFonts.has(parent);
+}
+
+
+/**
+ * Put back children that something else took out of `domNode`, and remove the
+ * <font> elements a translator left in their place. The page is translated
+ * again by the translator when it sees the new text.
+ */
+function _VirtualDom_replant(domNode, tNodes)
+{
+	var anchor = null;
+	for (var i = tNodes.length - 1; i >= 0; i--)
+	{
+		var kid = _VirtualDom_tNodeDomNode(tNodes[i]);
+		if (_VirtualDom_isLost(kid))
+		{
+			var before = anchor ? anchor.previousSibling : domNode.lastChild;
+			while (before && before.localName === 'font' && !_VirtualDom_treeFonts.has(before))
+			{
+				var next = before.previousSibling;
+				domNode.removeChild(before);
+				before = next;
+			}
+			domNode.insertBefore(kid, anchor);
+		}
+		anchor = _VirtualDom_within(domNode, kid) || anchor;
+	}
+}
+
+
+/** The child of `domNode` that holds `kid` (which something may have wrapped). */
+function _VirtualDom_within(domNode, kid)
+{
+	while (kid && kid.parentNode !== domNode) { kid = kid.parentNode; }
+	return kid;
+}
+
+
+function _VirtualDom_replantIfLost(domNode, tNodes)
+{
+	if (_VirtualDom_lostKid)
+	{
+		_VirtualDom_lostKid = false;
+		_VirtualDom_replant(domNode, tNodes);
+	}
+}
+
+
+/** Before children are added, removed or moved: put back the lost ones. */
+function _VirtualDom_replantLost(domNode, tNodes)
+{
+	for (var i = 0; i < tNodes.length; i++)
+	{
+		if (tNodes[i] && _VirtualDom_tNodeDomNode(tNodes[i]).parentNode !== domNode)
+		{
+			_VirtualDom_replant(domNode, tNodes);
+			return;
+		}
+	}
+}
+
+
+function _VirtualDom_removeKid(tNode)
+{
+	var kid = _VirtualDom_tNodeDomNode(tNode);
+	kid.parentNode && kid.parentNode.removeChild(kid);
+}
+
+
+/**
+ * Remove all children. Setting textContent does it in one native call, but
+ * would also take nodes that are not ours.
+ */
+function _VirtualDom_clearKids(domNode, tNodes)
+{
+	if (domNode.childNodes.length === tNodes.length) { domNode.textContent = ''; }
+	for (var i = 0; i < tNodes.length; i++) { _VirtualDom_removeKid(tNodes[i]); }
+}
+
+
+/** Render vnodes from..to and insert them before `anchor`. */
+function _VirtualDom_insertKids(domNode, anchor, kids, keyed, tNodes, from, to, eventNode)
+{
+	for (var i = from; i < to; i++)
+	{
+		tNodes[i] = _VirtualDom_render(keyed ? kids[i].b : kids[i], eventNode);
+		domNode.insertBefore(_VirtualDom_tNodeDomNode(tNodes[i]), anchor);
+	}
 }
 
 
@@ -2238,7 +2187,7 @@ function _VirtualDom_update(domNode, x, y, eventNode)
 	if (!tNode)
 	{
 		// First update — no tNode exists yet. Build from existing DOM.
-		tNode = _VirtualDom_buildTNode(domNode, x);
+		tNode = _VirtualDom_buildTNode(domNode, x, eventNode);
 	}
 
 	var newTNode = _VirtualDom_updateTNode(tNode, x, y, eventNode);
@@ -2272,6 +2221,10 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 			y = _VirtualDom_dekey(y);
 			yType = __2_NODE;
 		}
+		else if (xType === __2_KEYED_NODE && yType === __2_NODE)
+		{
+			x = _VirtualDom_dekey(x);
+		}
 		else
 		{
 			return _VirtualDom_redrawTNode(_VirtualDom_tNodeDomNode(tNode), y, eventNode);
@@ -2284,18 +2237,10 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 			var domNode = tNode.__domNode;
 			if (x.__text !== y.__text)
 			{
-				// Detect translated text (browser/extension translation):
-				// if DOM text doesn't match old vdom, a translator changed it.
-				// We preserve the translation by not updating, and mark the
-				// tNode so the fast-path render won't clobber it with textContent=.
-				if (domNode.nodeType === 3 && domNode.data === x.__text)
-				{
-					domNode.replaceData(0, domNode.length, y.__text);
-				}
-				else
-				{
-					domNode.__translated = true;
-				}
+				// virtualize turns comments into empty texts
+				if (domNode.nodeType !== 3) { return _VirtualDom_redrawTNode(domNode, y, eventNode); }
+				if (domNode.data !== y.__text) { domNode.data = y.__text; }
+				if (_VirtualDom_isLost(domNode)) { _VirtualDom_lostKid = true; }
 			}
 			return tNode;
 
@@ -2316,59 +2261,22 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 				// controlled input whose value was mutated by the user. Sync
 				// live props (value, checked, selectedIndex) without a full
 				// re-render so the model stays authoritative.
-				// Skip quickVisit for hydrateClone-created tNodes: they have no
-				// controlled inputs (rows only contain text + static attrs).
-				if (tNode.__hasLiveProps !== false)
-				{
-					_VirtualDom_quickVisit(y, tNode);
-				}
+				_VirtualDom_quickVisit(y, tNode);
 				return tNode;
 			}
 			return _VirtualDom_updateTNode(tNode, _VirtualDom_forceThunk(x), _VirtualDom_forceThunk(y), eventNode);
 
 		case __2_TAGGER:
-			var xTaggers = x.__tagger;
-			var yTaggers = y.__tagger;
-			var nesting = false;
-
-			var xSubNode = x.__node;
-			while (xSubNode.$ === __2_TAGGER)
-			{
-				nesting = true;
-				typeof xTaggers !== 'object'
-					? xTaggers = [xTaggers, xSubNode.__tagger]
-					: xTaggers.push(xSubNode.__tagger);
-				xSubNode = xSubNode.__node;
-			}
-
-			var ySubNode = y.__node;
-			while (ySubNode.$ === __2_TAGGER)
-			{
-				nesting = true;
-				typeof yTaggers !== 'object'
-					? yTaggers = [yTaggers, ySubNode.__tagger]
-					: yTaggers.push(ySubNode.__tagger);
-				ySubNode = ySubNode.__node;
-			}
-
-			if (nesting && xTaggers.length !== yTaggers.length)
+			var taggers = _VirtualDom_taggers(y);
+			var send = tNode.__eventNode;
+			if (send.__taggers.length !== taggers.length)
 			{
 				return _VirtualDom_redrawTNode(_VirtualDom_tNodeDomNode(tNode), y, eventNode);
 			}
-
-			// Build updated eventNode with new tagger wrapping
-			var subEventNode;
-			if (nesting ? !_VirtualDom_pairwiseRefEqual(xTaggers, yTaggers) : xTaggers !== yTaggers)
-			{
-				subEventNode = _VirtualDom_wrapEventNode(yTaggers, eventNode);
-			}
-			else
-			{
-				subEventNode = tNode.__eventNode || _VirtualDom_wrapEventNode(yTaggers, eventNode);
-			}
-
-			var childTNode = _VirtualDom_updateTNode(tNode.__child, xSubNode, ySubNode, subEventNode);
-			return { __tagger: yTaggers, __eventNode: subEventNode, __child: childTNode };
+			send.__taggers = taggers;
+			send.__parent = eventNode;
+			tNode.__child = _VirtualDom_updateTNode(tNode.__child, _VirtualDom_untagged(x), _VirtualDom_untagged(y), send);
+			return tNode;
 
 		case __2_NODE:
 			var domNode = tNode.__domNode;
@@ -2378,15 +2286,14 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 			}
 
 			// Short-circuit: skip diffFacts when facts are reference-equal.
-			// Enabled by singleAttrFacts WeakMap: static single-attr nodes (colMd1,
-			// colMd4, etc.) always produce the same cached facts object.
+			// A constant single attribute always has the same facts object.
 			if (x.__facts !== y.__facts)
 			{
 				var factsDiff = _VirtualDom_diffFacts(x.__facts, y.__facts);
 				if (factsDiff) { _VirtualDom_applyFacts(domNode, eventNode, factsDiff); }
 			}
 
-			var newKidTNodes = _VirtualDom_updateTNodeKids(domNode, tNode.__kids, x.__kids, y.__kids, eventNode);
+			var newKidTNodes = _VirtualDom_updateTNodeKids(_VirtualDom_kidHost(domNode, y.__tag), tNode.__kids, x.__kids, y.__kids, eventNode);
 			tNode.__kids = newKidTNodes;
 			// facts were applied before the kids; redo a select's value now
 			if (x.__facts !== y.__facts) { _VirtualDom_syncSelect(domNode, y.__facts); }
@@ -2405,7 +2312,7 @@ function _VirtualDom_updateTNode(tNode, x, y, eventNode)
 				if (factsDiff) { _VirtualDom_applyFacts(domNode, eventNode, factsDiff); }
 			}
 
-			var newKidTNodes = _VirtualDom_updateTNodeKeyedKids(domNode, tNode.__kids, x.__kids, y.__kids, eventNode);
+			var newKidTNodes = _VirtualDom_updateTNodeKeyedKids(_VirtualDom_kidHost(domNode, y.__tag), tNode.__kids, x.__kids, y.__kids, eventNode);
 			tNode.__kids = newKidTNodes;
 			// facts were applied before the kids; redo a select's value now
 			if (x.__facts !== y.__facts) { _VirtualDom_syncSelect(domNode, y.__facts); }
@@ -2438,60 +2345,53 @@ function _VirtualDom_updateTNodeKids(domNode, kidTNodes, xKids, yKids, eventNode
 {
 	var xLen = xKids.length;
 	var yLen = yKids.length;
-
-	// Fast path: clear all children (e.g. Clear button → 0 rows).
-	// textContent='' removes all children in a single native C++ operation,
-	// avoiding the cost of 1000 individual removeChild calls + reindexing.
-	if (yLen === 0)
-	{
-		if (xLen > 0) { domNode.textContent = ''; }
-		return kidTNodes.length === 0 ? kidTNodes : [];
-	}
-
-	// Same-length fast path: mutate kidTNodes in-place, avoid new Array allocation.
-	// This is the common case for static tree nodes (tr's 4 tds, td's 1 child, etc.)
-	// since view() rarely changes the number of non-keyed children.
-	if (xLen === yLen)
-	{
-		for (var i = 0; i < xLen; i++)
-		{
-			kidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i], yKids[i], eventNode);
-		}
-		return kidTNodes;
-	}
-
-	var newKidTNodes = new Array(yLen);
 	var minLen = xLen < yLen ? xLen : yLen;
 
-	// Update existing children pairwise
+	if (yLen === 0)
+	{
+		if (xLen > 0)
+		{
+			_VirtualDom_replantLost(domNode, kidTNodes);
+			_VirtualDom_clearKids(domNode, kidTNodes);
+		}
+		return [];
+	}
+
+	if (xLen !== yLen) { _VirtualDom_replantLost(domNode, kidTNodes); }
+
 	for (var i = 0; i < minLen; i++)
 	{
-		newKidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i], yKids[i], eventNode);
+		kidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i], yKids[i], eventNode);
 	}
+	_VirtualDom_replantIfLost(domNode, kidTNodes);
 
-	// Remove excess old children (reverse order to avoid index shifting).
-	// All kidTNodes are direct children of domNode, so removeChild is safe
-	// without a parentNode check.
-	for (var i = xLen - 1; i >= yLen; i--)
-	{
-		domNode.removeChild(_VirtualDom_tNodeDomNode(kidTNodes[i]));
-	}
+	for (var i = minLen; i < xLen; i++) { _VirtualDom_removeKid(kidTNodes[i]); }
+	if (xLen > yLen) { kidTNodes.length = yLen; }
 
-	// Append new children via DocumentFragment to batch all DOM inserts into
-	// a single reflow-triggering operation instead of N separate appends.
+	// Not simply at the end: something else may have added nodes there.
 	if (xLen < yLen)
 	{
-		var frag = _VirtualDom_doc.createDocumentFragment();
-		for (var i = xLen; i < yLen; i++)
-		{
-			var kidTNode = _VirtualDom_render(yKids[i], eventNode);
-			newKidTNodes[i] = kidTNode;
-			frag.appendChild(_VirtualDom_tNodeDomNode(kidTNode));
-		}
-		domNode.appendChild(frag);
+		_VirtualDom_insertKids(domNode, _VirtualDom_after(domNode, kidTNodes, xLen - 1), yKids, false, kidTNodes, xLen, yLen, eventNode);
 	}
 
-	return newKidTNodes;
+	return kidTNodes;
+}
+
+
+/** The first of kids i.. that is in `domNode`. */
+function _VirtualDom_firstWithin(domNode, tNodes, i)
+{
+	var found = null;
+	for (; !found && i < tNodes.length; i++) { found = _VirtualDom_within(domNode, _VirtualDom_tNodeDomNode(tNodes[i])); }
+	return found;
+}
+
+
+/** The node that follows kid i, or null when new children go at the end. */
+function _VirtualDom_after(domNode, tNodes, i)
+{
+	var last = i < 0 ? null : _VirtualDom_within(domNode, _VirtualDom_tNodeDomNode(tNodes[i]));
+	return last ? last.nextSibling : null;
 }
 
 
@@ -2523,11 +2423,11 @@ function _VirtualDom_lisIndices(arr)
 		tailIndices[lo] = i;
 		parent[i] = lo > 0 ? tailIndices[lo - 1] : -1;
 	}
-	var result = new Set();
+	var result = new Uint8Array(n);
 	var idx = tailIndices.length > 0 ? tailIndices[tailIndices.length - 1] : -1;
 	while (idx >= 0)
 	{
-		result.add(idx);
+		result[idx] = 1;
 		idx = parent[idx];
 	}
 	return result;
@@ -2535,289 +2435,153 @@ function _VirtualDom_lisIndices(arr)
 
 
 /**
- * Update keyed children using tNode references. Uses a map from
- * key → { vnode, tNode, used } for O(1) lookup. Handles insertions,
- * removals, and reorders without walking the live DOM.
+ * Update keyed children. A kid keeps its DOM node as long as its key is in the
+ * list, and a new key always gets a new DOM node: a changed key is how a view
+ * asks for a fresh element, with no focus, scroll position or input state left
+ * from the old one.
  *
- * Prefers Element.prototype.moveBefore (Chrome 133+) for reordering when
- * available, falling back to insertBefore.
+ * Kids with equal keys at both ends are patched in place. What is left in the
+ * middle is matched by key, in order for a key that occurs more than once, and
+ * moved with as few DOM operations as possible.
  */
 function _VirtualDom_updateTNodeKeyedKids(domNode, kidTNodes, xKids, yKids, eventNode)
 {
-	// O(1) clear: mirrors the non-keyed fast path. No key map, no removeChild loop.
-	if (yKids.length === 0)
+	var xLen = xKids.length;
+	var yLen = yKids.length;
+
+	if (xLen === 0)
 	{
-		if (xKids.length > 0) { domNode.textContent = ''; }
-		return [];
+		var created = new Array(yLen);
+		_VirtualDom_insertKids(domNode, null, yKids, true, created, 0, yLen, eventNode);
+		return created;
 	}
 
-	// Opt EC: empty-to-N fast path — xKids is empty (initial create). Render all
-	// new rows into a single DocumentFragment and append in one DOM call. Avoids
-	// building the key map and running the LIS algorithm entirely.
-	if (xKids.length === 0)
-	{
-		var frag = _VirtualDom_doc.createDocumentFragment();
-		var newKidTNodes = new Array(yKids.length);
-		for (var i = 0; i < yKids.length; i++)
-		{
-			var newTNode = _VirtualDom_render(yKids[i].b, eventNode);
-			newKidTNodes[i] = newTNode;
-			frag.appendChild(_VirtualDom_tNodeDomNode(newTNode));
-		}
-		domNode.appendChild(frag);
-		return newKidTNodes;
-	}
+	var start = 0;
+	var end = 0;
+	var minLen = xLen < yLen ? xLen : yLen;
+	while (start < minLen && xKids[start].a === yKids[start].a) { start++; }
 
-	// Fast path: pure append — the first xKids.length new keys exactly match all
-	// old keys in the same order, and the tail keys are all new. Avoids building
-	// the key map and running the O(n log n) LIS algorithm. This is the common
-	// case for the Append button (add 1000 rows to 1000 existing rows).
-	if (xKids.length > 0 && yKids.length > xKids.length)
+	// same keys in the same order
+	if (start === xLen && start === yLen)
 	{
-		var isPureAppend = true;
-		for (var i = 0; i < xKids.length; i++)
+		for (var i = 0; i < xLen; i++)
 		{
-			if (xKids[i].a !== yKids[i].a)
-			{
-				isPureAppend = false;
-				break;
-			}
+			kidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i].b, yKids[i].b, eventNode);
 		}
-		if (isPureAppend)
-		{
-			var newKidTNodes = new Array(yKids.length);
-			for (var i = 0; i < xKids.length; i++)
-			{
-				newKidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i].b, yKids[i].b, eventNode);
-			}
-			var frag = _VirtualDom_doc.createDocumentFragment();
-			for (var i = xKids.length; i < yKids.length; i++)
-			{
-				var newTNode = _VirtualDom_render(yKids[i].b, eventNode);
-				newKidTNodes[i] = newTNode;
-				frag.appendChild(_VirtualDom_tNodeDomNode(newTNode));
-			}
-			domNode.appendChild(frag);
-			return newKidTNodes;
-		}
-	}
-
-	// Opt TF: trim-from-front fast path — covers REMOVE (removes first N rows from keyed list).
-	// Detected by: first yKid key matches xKid[trimCount].a AND last keys match.
-	// For the 1k-rows REMOVE benchmark: removes 1 selected row from front of 1000→999.
-	if (yKids.length > 0 && yKids.length < xKids.length)
-	{
-		var trimCount = xKids.length - yKids.length;
-		if (xKids[trimCount].a === yKids[0].a && xKids[xKids.length - 1].a === yKids[yKids.length - 1].a)
-		{
-			for (var i = 0; i < trimCount; i++)
-			{
-				domNode.removeChild(_VirtualDom_tNodeDomNode(kidTNodes[i]));
-			}
-			var newKidTNodes = new Array(yKids.length);
-			for (var i = 0; i < yKids.length; i++)
-			{
-				var xb = xKids[trimCount + i].b, yb = yKids[i].b;
-				if (xb === yb) { newKidTNodes[i] = kidTNodes[trimCount + i]; continue; }
-				newKidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[trimCount + i], xb, yb, eventNode);
-			}
-			return newKidTNodes;
-		}
-	}
-
-	// Opt K: same-length same-order fast path — covers SELECT, UPDATE, and same-order REMOVE.
-	// When xLen === yLen and all keys appear in the same order, no moves or DOM reorder needed.
-	// Work runs synchronously in updateIfNeeded (M+1 rAF) — not Phase2 (M+2) — so it does not
-	// add to bench (bench = 2F-P). Phase2 would add D_phase2 to bench.
-	if (xKids.length === yKids.length)
-	{
-		var sameOrder = true;
-		for (var i = 0; i < xKids.length; i++)
-		{
-			if (xKids[i].a !== yKids[i].a) { sameOrder = false; break; }
-		}
-		if (sameOrder)
-		{
-			var newKidTNodes = new Array(xKids.length);
-			for (var i = 0; i < xKids.length; i++) {
-				newKidTNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i].b, yKids[i].b, eventNode);
-			}
-			return newKidTNodes;
-		}
-	}
-
-	// Opt FR: full-replace in-place — when all new keys are completely different (detected via
-	// first/middle/last key check), reuse the existing DOM nodes position by position and patch
-	// their content, instead of moving nodes. The patch is synchronous: the DOM matches the new
-	// view when the update returns (an earlier deferral to the next animation frame showed the
-	// old content for a frame and used canopy/browser's _Browser_requestAnimationFrame, which a
-	// virtual-dom without canopy/browser does not have).
-	if (xKids.length === yKids.length && xKids.length >= 4 &&
-		xKids[0].a !== yKids[0].a &&
-		xKids[xKids.length >> 1].a !== yKids[xKids.length >> 1].a &&
-		xKids[xKids.length - 1].a !== yKids[xKids.length - 1].a)
-	{
-		for (var fr = 0; fr < kidTNodes.length; fr++)
-		{
-			kidTNodes[fr] = _VirtualDom_updateTNode(kidTNodes[fr], xKids[fr].b, yKids[fr].b, eventNode);
-		}
+		_VirtualDom_replantIfLost(domNode, kidTNodes);
 		return kidTNodes;
 	}
 
-	// Build map: key → { vnode, tNode, used } and orphan pool (unmatched old nodes)
-	// for recycling. Orphans are collected in xKids order (= prior DOM order) so
-	// that assigning them in-order to unmatched new positions requires no extra moves.
-	var oldMap = {};
-	for (var i = 0; i < xKids.length; i++)
+	while (end < minLen - start && xKids[xLen - 1 - end].a === yKids[yLen - 1 - end].a) { end++; }
+	var xEnd = xLen - end;
+	var yEnd = yLen - end;
+
+	_VirtualDom_replantLost(domNode, kidTNodes);
+
+	var tNodes = new Array(yLen);
+	for (var i = 0; i < start; i++)
 	{
-		var xKey = xKids[i].a;
-		oldMap[xKey] = { vnode: xKids[i].b, tNode: kidTNodes[i], used: false };
+		tNodes[i] = _VirtualDom_updateTNode(kidTNodes[i], xKids[i].b, yKids[i].b, eventNode);
+	}
+	for (var i = 1; i <= end; i++)
+	{
+		tNodes[yLen - i] = _VirtualDom_updateTNode(kidTNodes[xLen - i], xKids[xLen - i].b, yKids[yLen - i].b, eventNode);
 	}
 
-	// Build new tNode array and DOM order.
-	// Two passes: first match existing keys, then assign orphans to unmatched
-	// positions rather than creating fresh DOM nodes. This avoids the costly
-	// remove+create cycle on operations like Replace where all keys change.
-	var newKidTNodes = new Array(yKids.length);
-	var newDomOrder = new Array(yKids.length);
-	var unmatchedPositions = [];
+	// `after` is the node behind the middle part; it can be a foreign one
+	var after = end > 0
+		? _VirtualDom_firstWithin(domNode, tNodes, yEnd)
+		: _VirtualDom_after(domNode, kidTNodes, xLen - 1);
 
-	for (var i = 0; i < yKids.length; i++)
+	// key → first unmatched old kid with that key; `next` links to the others
+	var oldIndices = null;
+	var matches = 0;
+	if (start < xEnd && start < yEnd)
 	{
-		var old = oldMap[yKids[i].a];
-		if (old)
+		var first = new Map();
+		var next = new Int32Array(xLen);
+		for (var i = xEnd - 1; i >= start; i--)
 		{
-			var newTNode = _VirtualDom_updateTNode(old.tNode, old.vnode, yKids[i].b, eventNode);
-			old.used = true;
-			newKidTNodes[i] = newTNode;
-			newDomOrder[i] = _VirtualDom_tNodeDomNode(newTNode);
+			var following = first.get(xKids[i].a);
+			next[i] = following === undefined ? -1 : following;
+			first.set(xKids[i].a, i);
 		}
-		else
-		{
-			unmatchedPositions.push(i);
-		}
-	}
 
-	// Collect unused old entries in xKids (= prior DOM) order for recycling
-	var orphanPool = [];
-	for (var i = 0; i < xKids.length; i++)
-	{
-		var entry = oldMap[xKids[i].a];
-		if (!entry.used)
+		oldIndices = new Int32Array(yEnd - start);
+		for (var i = start; i < yEnd; i++)
 		{
-			orphanPool.push(entry);
-		}
-	}
-
-	// Assign orphans to unmatched positions (patch in place) or create fresh nodes
-	var orphanIdx = 0;
-	for (var i = 0; i < unmatchedPositions.length; i++)
-	{
-		var pos = unmatchedPositions[i];
-		var yKid = yKids[pos].b;
-		if (orphanIdx < orphanPool.length)
-		{
-			// Recycle: patch an existing DOM node instead of destroy+create.
-			// For compatible node types this is an in-place attribute/text patch.
-			// For incompatible types _VirtualDom_updateTNode calls redrawTNode
-			// which does replaceChild, keeping the new element in the same DOM slot.
-			var orphan = orphanPool[orphanIdx++];
-			var newTNode = _VirtualDom_updateTNode(orphan.tNode, orphan.vnode, yKid, eventNode);
-			newKidTNodes[pos] = newTNode;
-			newDomOrder[pos] = _VirtualDom_tNodeDomNode(newTNode);
-		}
-		else
-		{
-			// No orphan available: create a fresh DOM node
-			var newTNode = _VirtualDom_render(yKid, eventNode);
-			newKidTNodes[pos] = newTNode;
-			newDomOrder[pos] = _VirtualDom_tNodeDomNode(newTNode);
+			var index = first.get(yKids[i].a);
+			if (index === undefined || index < 0) { oldIndices[i - start] = -1; continue; }
+			first.set(yKids[i].a, next[index]);
+			oldIndices[i - start] = index;
+			tNodes[i] = _VirtualDom_updateTNode(kidTNodes[index], xKids[index].b, yKids[i].b, eventNode);
+			kidTNodes[index] = null;
+			matches++;
 		}
 	}
 
-	// Remove only the orphans that were not recycled
-	for (var i = orphanIdx; i < orphanPool.length; i++)
+	if (start + end + matches === 0)
 	{
-		var oldDom = _VirtualDom_tNodeDomNode(orphanPool[i].tNode);
-		if (oldDom.parentNode)
+		_VirtualDom_clearKids(domNode, kidTNodes);
+		_VirtualDom_insertKids(domNode, after, yKids, true, tNodes, 0, yLen, eventNode);
+		return tNodes;
+	}
+
+	for (var i = start; i < xEnd; i++)
+	{
+		if (kidTNodes[i]) { _VirtualDom_removeKid(kidTNodes[i]); }
+	}
+
+	if (matches === 0)
+	{
+		if (start < yEnd) { _VirtualDom_insertKids(domNode, after, yKids, true, tNodes, start, yEnd, eventNode); }
+	}
+	else
+	{
+		_VirtualDom_placeKids(domNode, after, yKids, tNodes, start, yEnd, oldIndices, eventNode);
+	}
+	_VirtualDom_replantIfLost(domNode, tNodes);
+	return tNodes;
+}
+
+
+/**
+ * Put the kids start..end in order before `anchor`, working from the last one
+ * to the first. Kids on the longest increasing subsequence stay where they
+ * are, others are moved, and runs of new ones are rendered and inserted at
+ * once.
+ */
+function _VirtualDom_placeKids(domNode, after, yKids, tNodes, start, end, oldIndices, eventNode)
+{
+	var stays = _VirtualDom_lisIndices(oldIndices);
+	var i = end - 1;
+	while (i >= start)
+	{
+		if (oldIndices[i - start] < 0)
 		{
-			oldDom.parentNode.removeChild(oldDom);
+			var from = i;
+			while (from > start && oldIndices[from - 1 - start] < 0) { from--; }
+			_VirtualDom_insertKids(domNode, _VirtualDom_firstWithin(domNode, tNodes, i + 1) || after, yKids, true, tNodes, from, i + 1, eventNode);
+			i = from;
 		}
-	}
-
-	// Fast path: no prior children (initial render or post-clear). All nodes are
-	// fresh — batch-insert via a single DocumentFragment to avoid N live-DOM
-	// mutations that would each invalidate browser layout.
-	if (kidTNodes.length === 0)
-	{
-		var frag = _VirtualDom_doc.createDocumentFragment();
-		for (var i = 0; i < newDomOrder.length; i++)
+		else if (!stays[i - start])
 		{
-			frag.appendChild(newDomOrder[i]);
+			_VirtualDom_moveKid(domNode, _VirtualDom_tNodeDomNode(tNodes[i]), _VirtualDom_firstWithin(domNode, tNodes, i + 1) || after);
 		}
-		domNode.appendChild(frag);
-		return newKidTNodes;
+		i--;
 	}
+}
 
-	// Efficient O(n log n) DOM reordering using minimum-moves algorithm.
-	// Computes the LIS of current DOM positions in desired order and only
-	// moves elements NOT in the LIS, processing right-to-left so that
-	// anchor references remain valid throughout.
-	//
-	// Build current-position map from prior tNodes — no DOM attribute scan or
-	// marker attributes needed. Maps each old DOM node to its prior list index
-	// so we can detect which elements are already in the correct relative order.
-	var nodeToIdx = new Map();
-	for (var i = 0; i < kidTNodes.length; i++)
-	{
-		nodeToIdx.set(_VirtualDom_tNodeDomNode(kidTNodes[i]), i);
-	}
 
-	// Compute old indices for desired order (-1 for freshly rendered nodes
-	// not yet in the DOM, e.g. the newly appended rows in an Append operation).
-	var oldIndices = new Array(newDomOrder.length);
-	for (var i = 0; i < newDomOrder.length; i++)
-	{
-		var idx = nodeToIdx.get(newDomOrder[i]);
-		oldIndices[i] = (idx !== undefined) ? idx : -1;
-	}
-
-	// Find which positions are already in relative order (LIS). Fresh nodes
-	// (value -1) are excluded from the LIS computation — they always need
-	// insertion since they are not yet in the DOM.
-	var lisSet = _VirtualDom_lisIndices(oldIndices);
-
-	// Insert fresh nodes and move non-LIS existing nodes, right-to-left so
-	// that anchor references remain valid. Consecutive fresh nodes are batched
-	// into a single DocumentFragment to avoid N live-DOM mutations for Append.
-	var _moveBeforeOp = domNode.moveBefore ? domNode.moveBefore.bind(domNode) : null;
-	var i = newDomOrder.length - 1;
-	while (i >= 0)
-	{
-		if (lisSet.has(i)) { i--; continue; }
-		if (oldIndices[i] >= 0)
-		{
-			// Existing node that is not in the LIS: move it with one live-DOM op.
-			var anchor = (i + 1 < newDomOrder.length) ? newDomOrder[i + 1] : null;
-			if (_moveBeforeOp) { _moveBeforeOp(newDomOrder[i], anchor); }
-			else { domNode.insertBefore(newDomOrder[i], anchor); }
-			i--;
-		}
-		else
-		{
-			// Fresh node: scan left to collect all consecutive fresh nodes into a
-			// DocumentFragment, then insert the whole batch with one live-DOM op.
-			var j = i;
-			while (j > 0 && oldIndices[j - 1] < 0) { j--; }
-			var frag = _VirtualDom_doc.createDocumentFragment();
-			for (var k = j; k <= i; k++) { frag.appendChild(newDomOrder[k]); }
-			var anchor = (i + 1 < newDomOrder.length) ? newDomOrder[i + 1] : null;
-			domNode.insertBefore(frag, anchor);
-			i = j - 1;
-		}
-	}
-
-	return newKidTNodes;
+/**
+ * moveBefore keeps focus, animations and iframes alive, but only works on a
+ * node that is in the document.
+ */
+function _VirtualDom_moveKid(domNode, kid, anchor)
+{
+	domNode.moveBefore && kid.isConnected && kid.parentNode === domNode
+		? domNode.moveBefore(kid, anchor)
+		: domNode.insertBefore(kid, anchor);
 }
 
 
@@ -2841,7 +2605,6 @@ function _VirtualDom_updateTNodeKeyedKids(domNode, kidTNodes, xKids, yKids, even
  */
 function _VirtualDom_hydrate(domNode, vNode, eventNode)
 {
-	_VirtualDom_stampMarkers = true;
 	var tNode = _VirtualDom_hydrateHelp(domNode, vNode, eventNode);
 	var rootDom = _VirtualDom_tNodeDomNode(tNode);
 	_VirtualDom_treeMap.set(rootDom, tNode);
@@ -2860,42 +2623,25 @@ function _VirtualDom_hydrateHelp(domNode, vNode, eventNode)
 
 	if (tag === __2_TEXT)
 	{
+		if (domNode.data !== vNode.__text) { domNode.data = vNode.__text; }
 		return { __domNode: domNode };
 	}
 
 	if (tag === __2_TAGGER)
 	{
-		var subNode = vNode.__node;
-		var tagger = vNode.__tagger;
-
-		while (subNode.$ === __2_TAGGER)
-		{
-			typeof tagger !== 'object'
-				? tagger = [tagger, subNode.__tagger]
-				: tagger.push(subNode.__tagger);
-			subNode = subNode.__node;
-		}
-
-		var subEventRoot = _VirtualDom_wrapEventNode(tagger, eventNode);
-		var childTNode = _VirtualDom_hydrateHelp(domNode, subNode, subEventRoot);
-		return { __tagger: tagger, __eventNode: subEventRoot, __child: childTNode };
+		var eventTNode = _VirtualDom_eventTNode(vNode, eventNode);
+		eventTNode.__child = _VirtualDom_hydrateHelp(domNode, _VirtualDom_untagged(vNode), eventTNode.__eventNode);
+		return eventTNode;
 	}
 
 	if (tag === __2_CUSTOM)
 	{
-		if (domNode.setAttribute) { domNode.setAttribute(_VirtualDom_MARKER, _VirtualDom_nextMarkerId++); }
 		_VirtualDom_applyFacts(domNode, eventNode, vNode.__facts);
 		return { __domNode: domNode };
 	}
 
 	// NODE or KEYED_NODE
-	domNode.setAttribute(_VirtualDom_MARKER, _VirtualDom_nextMarkerId++);
-
-	var _divertHref = _VirtualDom_divertHrefToApp_current();
-	if (_divertHref && vNode.__tag == 'a')
-	{
-		domNode.addEventListener('click', _divertHref(domNode));
-	}
+	_VirtualDom_adopt(domNode, vNode);
 
 	// Apply only events (styles/attrs are already in the server-rendered HTML)
 	var facts = vNode.__facts;
@@ -2906,7 +2652,8 @@ function _VirtualDom_hydrateHelp(domNode, vNode, eventNode)
 
 	// Recurse into children
 	var kids = vNode.__kids;
-	var childNodes = domNode.childNodes;
+	var host = _VirtualDom_kidHost(domNode, vNode.__tag);
+	var childNodes = host.childNodes;
 	var isKeyed = tag === __2_KEYED_NODE;
 	var tNodeKids = new Array(kids.length);
 
@@ -2923,7 +2670,14 @@ function _VirtualDom_hydrateHelp(domNode, vNode, eventNode)
 		var kidText = _VirtualDom_textVNode(kidVNode);
 		if (kidText && (childNodes[j].nodeType !== 3 || (kidText.__text === '' && childNodes[j].data !== '')))
 		{
-			domNode.insertBefore(_VirtualDom_doc.createTextNode(''), childNodes[j]);
+			host.insertBefore(_VirtualDom_doc.createTextNode(''), childNodes[j]);
+		}
+		// Neighbouring texts arrive as one Text node: the rest of it belongs to
+		// the next kid.
+		else if (kidText && i + 1 < kids.length
+			&& childNodes[j].length > kidText.__text.length && childNodes[j].data.indexOf(kidText.__text) === 0)
+		{
+			childNodes[j].splitText(kidText.__text.length);
 		}
 		tNodeKids[i] = _VirtualDom_hydrateHelp(childNodes[j], kidVNode, eventNode);
 	}
@@ -2935,7 +2689,7 @@ function _VirtualDom_hydrateHelp(domNode, vNode, eventNode)
 	{
 		var missing = _VirtualDom_render(isKeyed ? kids[i].b : kids[i], eventNode);
 		tNodeKids[i] = missing;
-		domNode.appendChild(_VirtualDom_tNodeDomNode(missing));
+		host.appendChild(_VirtualDom_tNodeDomNode(missing));
 	}
 
 	return { __domNode: domNode, __kids: tNodeKids };
