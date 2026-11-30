@@ -435,8 +435,6 @@ function _VirtualDom_hydrateClone(domNode, vNode, shape, eventNode)
 		return eventTNode;
 	}
 
-	_VirtualDom_adopt(domNode, vNode);
-
 	var facts = vNode.__facts;
 	if (facts !== shape.__facts)
 	{
@@ -449,6 +447,7 @@ function _VirtualDom_hydrateClone(domNode, vNode, shape, eventNode)
 	}
 	if (facts['a__1_EVENT']) { _VirtualDom_applyEvents(domNode, eventNode, facts['a__1_EVENT']); }
 	_VirtualDom_applyProps(domNode, facts);
+	_VirtualDom_adopt(domNode, vNode);
 
 	var keyed = vNode.$ === __2_KEYED_NODE;
 	var kids = vNode.__kids;
@@ -1207,8 +1206,8 @@ function _VirtualDom_render(vNode, eventNode)
 		? _VirtualDom_doc.createElementNS(vNode.__namespace, vNode.__tag)
 		: _VirtualDom_doc.createElement(vNode.__tag);
 
-	_VirtualDom_adopt(domNode, vNode);
 	_VirtualDom_applyFacts(domNode, eventNode, vNode.__facts);
+	_VirtualDom_adopt(domNode, vNode);
 
 	var kids = vNode.__kids;
 	var host = _VirtualDom_kidHost(domNode, vNode.__tag);
@@ -2641,14 +2640,13 @@ function _VirtualDom_hydrateHelp(domNode, vNode, eventNode)
 	}
 
 	// NODE or KEYED_NODE
-	_VirtualDom_adopt(domNode, vNode);
-
 	// Apply only events (styles/attrs are already in the server-rendered HTML)
 	var facts = vNode.__facts;
 	if (facts['a__1_EVENT'])
 	{
 		_VirtualDom_applyEvents(domNode, eventNode, facts['a__1_EVENT']);
 	}
+	_VirtualDom_adopt(domNode, vNode);
 
 	// Recurse into children
 	var kids = vNode.__kids;
